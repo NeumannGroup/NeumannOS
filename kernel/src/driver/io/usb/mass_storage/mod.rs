@@ -41,7 +41,7 @@ impl USBMassStorageDevice {
             return false;
         };
 
-        let Some(_) = self.bot_read(
+        let Some(_) = self.bot_command(
             output_phys,
             CommandBlockWrapper {
                 signature: 0x43425355,
@@ -52,6 +52,7 @@ impl USBMassStorageDevice {
                 cdb_length: 16,
                 cdb,
             },
+            false,
         ) else {
             dealloc_dma_frame(output_phys);
             return false;
@@ -71,10 +72,11 @@ impl USBMassStorageDevice {
         return true;
     }
 
-    pub fn bot_read(
+    pub fn bot_command(
         &self,
         output_phys: u64,
         mut cbw: CommandBlockWrapper,
+        write: bool,
     ) -> Option<CommandStatusWrapper> {
         let mut tag = self.tag.lock();
         cbw.tag = tag.clone();
@@ -120,15 +122,28 @@ impl USBMassStorageDevice {
 
         dealloc_dma_frame(cbw_phys);
 
-        device.bulk_in.enqueue(data_trb(
-            output_phys,
-            cbw.data_transfer_length,
-            TRB_IOC,
-            Some(true),
-        ));
-        device
-            .regs
-            .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
+        if write {
+            device.bulk_out.enqueue(data_trb(
+                output_phys,
+                cbw.data_transfer_length,
+                TRB_IOC,
+                Some(false),
+            ));
+            device
+                .regs
+                .ring_doorbell(device.slot_id as u16, 2 * device.ep_out as u32);
+        } else {
+            device.bulk_in.enqueue(data_trb(
+                output_phys,
+                cbw.data_transfer_length,
+                TRB_IOC,
+                Some(true),
+            ));
+            device
+                .regs
+                .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
+        }
+
         {
             let mut ev = event_ring.lock();
             if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
@@ -215,7 +230,7 @@ impl BlockDevice for USBMassStorageDevice {
             cdb[7] = transfer_length as u8;
             cdb[8] = (transfer_length >> 8) as u8;
 
-            let Some(_) = self.bot_read(
+            let Some(_) = self.bot_command(
                 *phys,
                 CommandBlockWrapper {
                     signature: 0x43425355,
@@ -226,6 +241,7 @@ impl BlockDevice for USBMassStorageDevice {
                     cdb_length: 16,
                     cdb,
                 },
+                false,
             ) else {
                 for (phys, _) in &frames {
                     dealloc_dma_frame(*phys);
@@ -257,6 +273,7 @@ impl BlockDevice for USBMassStorageDevice {
 
         result
     }
+
     fn write_sectors(&self, sector: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
         let ss = self.sector_size as u64;
         if count == 0 {
@@ -318,7 +335,7 @@ impl BlockDevice for USBMassStorageDevice {
             cdb[7] = transfer_length as u8;
             cdb[8] = (transfer_length >> 8) as u8;
 
-            let Some(_) = self.bot_read(
+            let Some(_) = self.bot_command(
                 *phys,
                 CommandBlockWrapper {
                     signature: 0x43425355,
@@ -329,12 +346,13 @@ impl BlockDevice for USBMassStorageDevice {
                     cdb_length: 16,
                     cdb,
                 },
+                true,
             ) else {
                 for (phys, _) in &frames {
                     dealloc_dma_frame(*phys);
                 }
 
-                result = Err(BlockError::ReadError);
+                result = Err(BlockError::WriteError);
                 break;
             };
         }
