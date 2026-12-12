@@ -58,8 +58,35 @@ pub fn read_raw_bytes_from_disk(
     }
 }
 
+pub fn write_raw_bytes_to_disk(device: Arc<dyn BlockDevice>, offset: u64, data: &[u8]) -> bool {
+    let sector_size = device.sector_size() as u64;
+    let start_sector = offset / sector_size;
+    let start = (offset % sector_size) as usize;
+    let total = start + data.len();
+    let count = total.div_ceil(sector_size as usize) as u32;
+
+    let mut buffer_vec = vec![0u8; count as usize * sector_size as usize];
+
+    if device
+        .read_sectors(start_sector, count, buffer_vec.as_mut_slice())
+        .is_err()
+    {
+        return false;
+    }
+
+    buffer_vec[start..start + data.len()].copy_from_slice(data);
+
+    match device.write_sectors(start_sector, count, &buffer_vec) {
+        Ok(()) => true,
+        Err(error) => {
+            println!("write_sectors failed: {:?}", error);
+            false
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Ext2Inode {
     i_mode: u16,
     i_uid: u16,
@@ -118,6 +145,43 @@ impl Ext2Inode {
         }
     }
 
+    fn to_byte_array(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+
+        fn push_u16(out: &mut Vec<u8>, value: u16) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn push_u32(out: &mut Vec<u8>, value: u32) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+
+        push_u16(&mut out, self.i_mode);
+        push_u16(&mut out, self.i_uid);
+        push_u32(&mut out, self.i_size);
+        push_u32(&mut out, self.i_atime);
+        push_u32(&mut out, self.i_ctime);
+        push_u32(&mut out, self.i_mtime);
+        push_u32(&mut out, self.i_dtime);
+        push_u16(&mut out, self.i_gid);
+        push_u16(&mut out, self.i_links_count);
+        push_u32(&mut out, self.i_blocks);
+        push_u32(&mut out, self.i_flags);
+        push_u32(&mut out, self.i_osd1);
+
+        for &block in &self.i_block {
+            push_u32(&mut out, block);
+        }
+
+        push_u32(&mut out, self.i_generation);
+        push_u32(&mut out, self.i_file_acl);
+        push_u32(&mut out, self.i_dir_acl);
+        push_u32(&mut out, self.i_faddr);
+        out.extend_from_slice(&self.i_osd2);
+
+        out
+    }
+
     fn inode_type(&self) -> Option<Ext2InodeType> {
         match self.i_mode & 0xF000 {
             0x1000 => Some(Ext2InodeType::FIFO),
@@ -161,6 +225,37 @@ impl BlockGroupDescriptor {
                 reserved
             },
         }
+    }
+
+    fn to_byte_array(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+
+        fn push_u8(out: &mut Vec<u8>, value: u8) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn push_u16(out: &mut Vec<u8>, value: u16) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn push_u32(out: &mut Vec<u8>, value: u32) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+
+        push_u32(&mut out, self.bg_block_bitmap);
+        push_u32(&mut out, self.bg_inode_bitmap);
+        push_u32(&mut out, self.bg_inode_table);
+
+        push_u16(&mut out, self.bg_free_blocks_count);
+        push_u16(&mut out, self.bg_free_inodes_count);
+        push_u16(&mut out, self.bg_used_dirs_count);
+        push_u16(&mut out, self.bg_pad);
+
+        for something in self.bg_reserved {
+            push_u8(&mut out, something);
+        }
+
+        out
     }
 }
 

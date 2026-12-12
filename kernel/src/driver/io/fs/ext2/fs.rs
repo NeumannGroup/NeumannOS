@@ -1,3 +1,6 @@
+use crate::config::TIMER_FREQUENCY_HZ;
+use crate::driver::io::block::BlockError;
+use crate::driver::timer::TIMER;
 use crate::{
     driver::io::{
         block::BlockDevice,
@@ -6,13 +9,14 @@ use crate::{
             ext2::{
                 BlockGroupDescriptor, Ext2Inode, Ext2InodeType, Ext2Superblock,
                 read_raw_bytes_from_disk, read_u8_from_offset, read_u16_from_offset,
-                read_u32_from_offset,
+                read_u32_from_offset, write_raw_bytes_to_disk,
             },
         },
     },
     println,
     util::slice_to_array,
 };
+use alloc::vec;
 use alloc::{
     string::{String, ToString},
     sync::Arc,
@@ -26,6 +30,7 @@ pub struct Ext2FileSystem {
     block_group_count: u64,
     block_size: u32,
     inode_size: u32,
+    zeroed_block: Vec<u8>,
     device: Arc<dyn BlockDevice>,
 }
 
@@ -67,6 +72,7 @@ impl Ext2FileSystem {
             inode_size,
             block_offset,
             device: block_device.clone(),
+            zeroed_block: vec![0u8; block_size as usize],
         })
     }
 
@@ -90,10 +96,30 @@ impl Ext2FileSystem {
         Some(BlockGroupDescriptor::from_byte_array(raw.as_mut_slice()))
     }
 
+    pub fn write_block_group(&self, block_group_n: u64, data: &[u8]) -> bool {
+        if block_group_n >= self.block_group_count {
+            return false;
+        }
+
+        let bgdt_block = if self.block_size == 1024 { 2 } else { 1 };
+        let bgdt_offset = self.block_offset + bgdt_block * self.block_size as u64;
+
+        let descriptor_offset =
+            bgdt_offset + block_group_n * size_of::<BlockGroupDescriptor>() as u64;
+
+        write_raw_bytes_to_disk(self.device.clone(), descriptor_offset, data)
+    }
+
     pub fn get_block(&self, fs_block: u32) -> Option<Vec<u8>> {
         let byte_offset = self.block_offset + fs_block as u64 * self.block_size as u64;
 
         read_raw_bytes_from_disk(self.device.clone(), byte_offset, self.block_size)
+    }
+
+    pub fn write_block(&self, fs_block: u32, data: &[u8]) -> bool {
+        let byte_offset = self.block_offset + fs_block as u64 * self.block_size as u64;
+
+        write_raw_bytes_to_disk(self.device.clone(), byte_offset, data)
     }
 
     pub fn get_inode(&self, inode_n: u64) -> Option<Ext2Inode> {
@@ -120,6 +146,32 @@ impl Ext2FileSystem {
             &mut block_raw[offset as usize..offset as usize + self.inode_size as usize];
 
         Some(Ext2Inode::from_byte_array(inode_bytes))
+    }
+
+    fn write_inode(&self, inode_n: u64, new_inode: Ext2Inode) -> bool {
+        let inode = inode_n - 1;
+
+        let group = inode / self.superblock.s_inodes_per_group as u64;
+        let index = inode % self.superblock.s_inodes_per_group as u64;
+
+        let Some(block_group) = self.get_block_group(group) else {
+            return false;
+        };
+
+        let inode_offset = index * self.inode_size as u64;
+
+        let block = inode_offset / self.block_size as u64;
+        let offset = inode_offset % self.block_size as u64;
+
+        let fs_block = block_group.bg_inode_table as u64 + block;
+
+        let byte_offset = self.block_offset + fs_block * self.block_size as u64;
+
+        return write_raw_bytes_to_disk(
+            self.device.clone(),
+            byte_offset,
+            new_inode.to_byte_array().as_slice(),
+        );
     }
 
     fn collect_indirect_blocks(
@@ -150,14 +202,67 @@ impl Ext2FileSystem {
         Ok(())
     }
 
-    fn traverse_filesystem_tree(&self, path: &str) -> Result<Ext2Inode, FSError> {
+    fn alloc_block(&self) -> Option<u32> {
+        for block_group_n in 0..self.block_group_count {
+            let Some(mut block_group) = self.get_block_group(block_group_n) else {
+                continue;
+            };
+
+            let Some(mut block) = self.get_block(block_group.bg_block_bitmap) else {
+                continue;
+            };
+
+            for (byte_n, byte) in block.iter().enumerate() {
+                if *byte == 0xFF {
+                    continue;
+                }
+
+                for bit in 0..8 {
+                    if byte & (1 << bit) == 0 {
+                        let fs_block = (block_group_n as u32 * self.superblock.s_blocks_per_group)
+                            + byte_n as u32 * 8
+                            + bit;
+
+                        if fs_block >= self.superblock.s_blocks_count {
+                            return None;
+                        }
+
+                        block[byte_n] = byte | (1 << bit);
+
+                        self.write_block(block_group.bg_block_bitmap, &block);
+
+                        block_group.bg_free_blocks_count -= 1;
+                        self.write_block_group(block_group_n, &block_group.to_byte_array());
+                        // self.superblock.s_free_blocks_count -= 1;
+
+                        self.write_block(fs_block, &self.zeroed_block); // zero the block so it has no garbage data
+
+                        return Some(fs_block);
+                    }
+                }
+            }
+        }
+
+        return None;
+    }
+
+    fn create_file(&self, path: &str) -> Result<(), FSError> {
+        let creation_time =
+            TIMER.now().elapsed() + TIMER.get_date_at_boot() * TIMER_FREQUENCY_HZ as u64;
+        return Err(FSError::NotFound);
+    }
+
+    fn traverse_filesystem_tree(&self, path: &str) -> Result<(u64, Ext2Inode), FSError> {
         let mut path_parts: Vec<&str> = path
             .split("/")
             .filter(|s| !s.is_empty())
             .collect::<Vec<&str>>();
 
         if path_parts.is_empty() {
-            return self.get_inode(2).ok_or(FSError::IOError);
+            return self
+                .get_inode(2)
+                .map(|inode| (2, inode))
+                .ok_or(FSError::IOError);
         }
 
         let mut inode;
@@ -171,7 +276,20 @@ impl Ext2FileSystem {
             match inode.inode_type().unwrap_or(Ext2InodeType::CharDevice) {
                 Ext2InodeType::Directory => {
                     let mut dir_found = false;
+
+                    let mut blocks: Vec<u32> = Vec::new();
+
                     for &block in &inode.i_block[..12] {
+                        if block != 0 {
+                            blocks.push(block);
+                        }
+                    }
+
+                    self.collect_indirect_blocks(inode.i_block[12], 1, &mut blocks)?;
+                    self.collect_indirect_blocks(inode.i_block[13], 2, &mut blocks)?;
+                    self.collect_indirect_blocks(inode.i_block[14], 3, &mut blocks)?;
+
+                    for block in blocks {
                         if block == 0 {
                             break;
                         }
@@ -222,13 +340,101 @@ impl Ext2FileSystem {
             };
         }
 
-        return self.get_inode(inode_n).ok_or(FSError::IOError);
+        return self
+            .get_inode(inode_n)
+            .map(|inode| (inode_n, inode))
+            .ok_or(FSError::IOError);
+    }
+
+    fn write_direct_blocks(
+        &self,
+        current_block: &mut u32,
+        blocks: &mut [u32],
+        data: &[u8],
+    ) -> Result<(), FSError> {
+        for n in 0..blocks.len() {
+            let start = current_block.clone() as usize * self.block_size as usize;
+
+            if start > data.len() {
+                break;
+            }
+
+            if blocks[n] == 0 {
+                blocks[n] = self.alloc_block().ok_or(FSError::IOError)?;
+            }
+
+            let end = (start + self.block_size as usize).min(data.len());
+            if !self.write_block(blocks[n], &data[start..end]) {
+                return Err(FSError::IOError);
+            }
+            *current_block += 1;
+        }
+
+        return Ok(());
+    }
+
+    fn write_indirect_blocks(
+        &self,
+        current_block: &mut u32,
+        indirect_block_n: &mut u32,
+        data: &[u8],
+        mut depth: u8,
+    ) -> Result<(), FSError> {
+        if *indirect_block_n == 0 {
+            *indirect_block_n = self.alloc_block().ok_or(FSError::IOError)?;
+        }
+
+        let Some(indirect_block) = self.get_block(*indirect_block_n) else {
+            return Err(FSError::IOError);
+        };
+
+        let mut blocks: Vec<u32> = Vec::from_iter(indirect_block.chunks(4).map(|chunks| {
+            chunks[0] as u32
+                | ((chunks[1] as u32) << 8)
+                | ((chunks[2] as u32) << 16)
+                | ((chunks[3] as u32) << 24)
+        }));
+
+        if depth > 0 {
+            let mut block_writes: Vec<(usize, u32)> = Vec::new();
+            for (n, block) in blocks.iter().enumerate() {
+                let mut actual_block = if *block != 0 {
+                    *block
+                } else {
+                    let allocated_block = self.alloc_block().ok_or(FSError::IOError)?;
+
+                    block_writes.push((n as usize, allocated_block));
+
+                    allocated_block
+                };
+
+                self.write_indirect_blocks(current_block, &mut actual_block, data, depth - 1)?;
+            }
+
+            for (index, block_to_write) in block_writes {
+                blocks[index] = block_to_write;
+            }
+
+            self.write_block(*indirect_block_n, unsafe {
+                core::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 4)
+            })
+            .ok_or(FSError::IOError)?;
+
+            return Ok(());
+        } else {
+            self.write_direct_blocks(current_block, &mut blocks, data)?;
+            self.write_block(*indirect_block_n, unsafe {
+                core::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 4)
+            })
+            .ok_or(FSError::IOError)?;
+            return Ok(());
+        }
     }
 }
 
 impl FileSystem for Ext2FileSystem {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, FSError> {
-        let inode = self.traverse_filesystem_tree(path)?;
+        let (inode_n, inode) = self.traverse_filesystem_tree(path)?;
 
         if inode.inode_type() != Some(Ext2InodeType::File) {
             return Err(FSError::PermissionDenied);
@@ -268,19 +474,111 @@ impl FileSystem for Ext2FileSystem {
     }
 
     fn write_file(&self, path: &str, data: &[u8]) -> Result<usize, FSError> {
-        unimplemented!()
+        let result = self.traverse_filesystem_tree(path);
+
+        match result {
+            Ok((inode_n, mut inode)) => {
+                if inode.inode_type() != Some(Ext2InodeType::File) {
+                    return Err(FSError::PermissionDenied);
+                }
+
+                let size = data.len() as u32;
+                let modification_time =
+                    TIMER.now().elapsed() / TIMER_FREQUENCY_HZ as u64 + TIMER.get_date_at_boot();
+
+                let mut current_block = 0;
+
+                self.write_direct_blocks(&mut current_block, &mut inode.i_block[..12], data)?;
+
+                if data.len() > 12 * self.block_size as usize {
+                    self.write_indirect_blocks(
+                        &mut current_block,
+                        &mut inode.i_block[12],
+                        data,
+                        1,
+                    )?;
+                }
+
+                if data.len() > (12 + (self.block_size as usize / 4)) * (self.block_size as usize) {
+                    self.write_indirect_blocks(
+                        &mut current_block,
+                        &mut inode.i_block[13],
+                        data,
+                        2,
+                    )?;
+                }
+
+                if data.len()
+                    > (12 + (self.block_size as usize / 4) + (self.block_size as usize / 4).pow(2))
+                        * (self.block_size as usize)
+                {
+                    self.write_indirect_blocks(
+                        &mut current_block,
+                        &mut inode.i_block[14],
+                        data,
+                        3,
+                    )?;
+                }
+
+                if !self.write_inode(
+                    inode_n,
+                    Ext2Inode {
+                        i_mode: inode.i_mode,
+                        i_uid: inode.i_uid,
+                        i_size: size,
+                        i_atime: inode.i_atime,
+                        i_ctime: inode.i_ctime,
+                        i_mtime: modification_time as u32,
+                        i_dtime: inode.i_dtime,
+                        i_gid: inode.i_gid,
+                        i_links_count: inode.i_links_count,
+                        i_blocks: size.div_ceil(self.block_size) * (self.block_size / 512),
+                        i_flags: inode.i_flags,
+                        i_osd1: inode.i_osd1,
+                        i_block: inode.i_block,
+                        i_generation: inode.i_generation,
+                        i_file_acl: inode.i_file_acl,
+                        i_dir_acl: inode.i_dir_acl,
+                        i_faddr: inode.i_faddr,
+                        i_osd2: inode.i_osd2,
+                    },
+                ) {
+                    return Err(FSError::IOError);
+                };
+
+                return Ok(data.len());
+            }
+            Err(FSError::NotFound) => {
+                self.create_file(path)?;
+                return self.write_file(path, data);
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        }
     }
 
     fn list_directory(&self, path: &str) -> Result<Vec<DirEntry>, FSError> {
-        let final_directory_inode = self.traverse_filesystem_tree(path)?;
+        let (inode_n, final_directory_inode) = self.traverse_filesystem_tree(path)?;
 
         if final_directory_inode.inode_type() != Some(Ext2InodeType::Directory) {
             return Err(FSError::PermissionDenied);
         }
 
         let mut entries = Vec::<DirEntry>::new();
+        let mut blocks: Vec<u32> = Vec::new();
 
         for &block in &final_directory_inode.i_block[..12] {
+            if block != 0 {
+                blocks.push(block);
+            }
+        }
+
+        self.collect_indirect_blocks(final_directory_inode.i_block[12], 1, &mut blocks)?;
+        self.collect_indirect_blocks(final_directory_inode.i_block[13], 2, &mut blocks)?;
+        self.collect_indirect_blocks(final_directory_inode.i_block[14], 3, &mut blocks)?;
+
+        for block in blocks {
             if block == 0 {
                 break;
             }
