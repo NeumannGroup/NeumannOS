@@ -165,7 +165,7 @@ impl Ext2FileSystem {
 
         let fs_block = block_group.bg_inode_table as u64 + block;
 
-        let byte_offset = self.block_offset + fs_block * self.block_size as u64;
+        let byte_offset = self.block_offset + fs_block * self.block_size as u64 + offset;
 
         return write_raw_bytes_to_disk(
             self.device.clone(),
