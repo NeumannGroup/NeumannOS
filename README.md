@@ -19,9 +19,15 @@ qemu-system-aarch64 -M virt,gic-version=2,secure=off -cpu cortex-a72 -device ram
 
 ## Kernel
 - x86_64 IDT, GDT, interrupts, kernel heap, PS2 mouse/keyboard, paging, syscalls and usermode.
-- aarch64 kernel heap, paging, interrupts, Virtio mouse/keyboard/block, syscalls, usermode
-- VFS, basic AHCI/PCI/GPT/NVMe/ext2 support
-- Scheduler which does round-robin switching as well as sleeping and waking processes
+- aarch64 kernel heap, paging, interrupts, syscalls, usermode
+- PS2 keyboard/mouse on x86_64, virtio-input on aarch64
+- VFS with mounts
+- PCI support on x86_64
+- AHCI/NVMe/USB Mass Storage support on x86_64
+- virtio-block support on aarch64
+- ext2 read/write support
+- GPT read support
+- Round-Robin scheduler
 - ELF64 ET_EXEC and ET_DYN loading, verifying and running support
 - IPC with granular permissions (read, write, manage)
 - basic (and insecure) SHM support
@@ -34,7 +40,7 @@ qemu-system-aarch64 -M virt,gic-version=2,secure=off -cpu cortex-a72 -device ram
 ## Apps
 - doomgeneric: Doom ported to XunilOS. Isn't as easy, as i am using Rust and had to write my own libc stub.
 - badapple: Grayscale Bad Apple by using numbers to represent shades of gray. Pretty easy, but this is the only place where I also used Python.
-- shell: simple shell with elf running, echo and file read commands.
+- shell: simplest "shell" possible
 - helloworld: just prints helloworld to serial
 
 ## Init
@@ -53,7 +59,7 @@ qemu-system-aarch64 -M virt,gic-version=2,secure=off -cpu cortex-a72 -device ram
 - User Heap
 - Window management
 - IPC support
-- Syscalls to call back to the kernel
+- XunilOS-native Syscalls (Linux compat comes later)
 - Primitives, Framebuffer and font rendering
 
 ## Mirrors
