@@ -110,7 +110,7 @@ impl XHCIController {
             return false;
         };
 
-        if !wait_until(|| (self.regs.usbsts() >> 2) & 1 == 0, 10_000_000) {
+        if !wait_until(|| (self.regs.usbsts() >> 11) & 1 == 0, 10_000_000) {
             println!(
                 "Failed to initialize XHCI Controller: Controller did not reset in time\nPCI Device: {:?}",
                 self.pci_device
@@ -197,7 +197,7 @@ impl XHCIController {
 
         for i in 0..self.max_ports {
             let port = self.regs.port(i);
-            port.set_portsc(port.portsc() | (1 << 4)); // power on
+            port.set_portsc(port.neutral_portsc() | (1 << 9)); // power on
         }
 
         for _ in 0..1_000_000 {
@@ -214,12 +214,16 @@ impl XHCIController {
                 println!("Port {}: Device is connected", i);
             }
 
-            port.set_portsc(port.portsc() | (1 << 6)); // reset
+            port.set_portsc(port.neutral_portsc() | (1 << 21));
 
-            if !wait_until(|| (port.portsc() >> 19) & 1 == 0, 1_000_000) {
+            port.set_portsc(port.neutral_portsc() | (1 << 4)); // reset
+
+            if !wait_until(|| port.portsc() & (1 << 21) != 0, 1_000_000) {
                 println!("Port {}: Reset change did not trigger in time", i);
                 continue;
             }
+
+            port.set_portsc(port.neutral_portsc() | (1 << 21));
 
             if !wait_until(|| (port.portsc() >> 1) & 1 == 1, 1_000_000) {
                 println!("Port {}: Port enable did not trigger in time", i);
@@ -384,19 +388,11 @@ impl XHCIController {
 
         let mut eps = [EpCtx::default(); 31];
         eps[0] = EpCtx {
-            ep_info: 1,
+            ep_info: 0,
             ep_info2: (4 << 3) | ((max_packet_size as u32) << 16) | (3 << 1), // control EP type, Error count = 3
             deq_ptr: transfer_ring_phys | 1,
             tx_info: max_packet_size as u32,
             reserved: [0u32; 3],
-        };
-
-        let encoded_speed = match device_speed {
-            1 => 0,
-            2 => 1,
-            3 => 2,
-            4 => 3,
-            _ => return,
         };
 
         unsafe {
@@ -409,7 +405,7 @@ impl XHCIController {
                         reserved: [0u32; 6],
                     },
                     slot: SlotCtx {
-                        dev_info: ((encoded_speed & 0xF) << 20),
+                        dev_info: ((device_speed & 0xF) << 20) | (1 << 27),
                         dev_info2: ((index as u32 + 1) << 16),
                         tt_info: 0,
                         dev_state: 0,
@@ -529,6 +525,8 @@ impl XHCIController {
         let mut protocol = 0;
         let mut bulk_in = 0;
         let mut bulk_out = 0;
+        let mut bulk_in_packet_size = 0;
+        let mut bulk_out_packet_size = 0;
 
         loop {
             if n >= configuration_desc_length {
@@ -537,6 +535,10 @@ impl XHCIController {
 
             let length = device_config[n as usize];
             let descriptor_type = device_config[(n + 1) as usize];
+
+            if length < 1 {
+                break;
+            }
 
             match descriptor_type {
                 4 => {
@@ -564,6 +566,11 @@ impl XHCIController {
                         return;
                     }
 
+                    let packet_size = u16::from_le_bytes([
+                        device_config[n as usize + 4],
+                        device_config[n as usize + 5],
+                    ]) & 0x7FF;
+
                     // check if endpoint is BULK
                     if device_config[(n + 3) as usize] & 0b11 == 0b10 {
                         let endpoint_addr = device_config[(n + 2) as usize];
@@ -571,9 +578,11 @@ impl XHCIController {
                         match (endpoint_addr >> 7) & 1 {
                             1 => {
                                 bulk_in = ep_num;
+                                bulk_in_packet_size = packet_size;
                             }
                             0 => {
                                 bulk_out = ep_num;
+                                bulk_out_packet_size = packet_size;
                             }
                             _ => {}
                         };
@@ -587,6 +596,14 @@ impl XHCIController {
             }
 
             n += length as u32;
+        }
+
+        if bulk_in == 0 || bulk_out == 0 || bulk_in_packet_size == 0 || bulk_out_packet_size == 0 {
+            println!(
+                "Port {} Warning: Found invalid descriptor values; stopping enumeration",
+                index
+            );
+            return;
         }
 
         if class != 0x08 || subclass != 0x06 || protocol != 0x50 {
@@ -634,19 +651,23 @@ impl XHCIController {
                 0b01 | 1 << (2 * (bulk_in as u32) + 1) | (1 << (2 * (bulk_out as u32)));
             (*(input_ctx_virt as *mut DeviceCtx)).slot = *(output_ctx_virt as *const SlotCtx);
 
+            let last_ctx = core::cmp::max(2 * bulk_in as usize + 1, 2 * bulk_out as usize);
+
+            let ctx = &mut (*(input_ctx_virt as *mut DeviceCtx));
+            ctx.slot.dev_info = (ctx.slot.dev_info & !(0x1F << 27)) | ((last_ctx as u32) << 27);
             (*(input_ctx_virt as *mut DeviceCtx)).eps[2 * bulk_in as usize] = EpCtx {
-                ep_info: 1,
-                ep_info2: EP_TYPE_BULK_IN | ((max_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
+                ep_info: 0,
+                ep_info2: EP_TYPE_BULK_IN | ((bulk_in_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
                 deq_ptr: bulk_in_ring_phys | 1,
-                tx_info: max_packet_size as u32,
+                tx_info: bulk_in_packet_size as u32,
                 reserved: [0u32; 3],
             };
 
             (*(input_ctx_virt as *mut DeviceCtx)).eps[2 * bulk_out as usize - 1] = EpCtx {
-                ep_info: 1,
-                ep_info2: EP_TYPE_BULK_OUT | ((max_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
+                ep_info: 0,
+                ep_info2: EP_TYPE_BULK_OUT | ((bulk_out_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
                 deq_ptr: bulk_out_ring_phys | 1,
-                tx_info: max_packet_size as u32,
+                tx_info: bulk_out_packet_size as u32,
                 reserved: [0u32; 3],
             };
         }
@@ -661,6 +682,7 @@ impl XHCIController {
                 "Port {} error: Configuring endpoint did not respond in time",
                 index
             );
+            return;
         };
 
         let base = output_ctx_virt as *const u8;

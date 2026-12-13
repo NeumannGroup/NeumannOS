@@ -166,7 +166,7 @@ pub fn init_x86_64<'a>(
             .iter()
             .flat_map(|c| c.devices.iter())
             .filter(|d| matches!(d.device_type, XHCIDeviceType::MassStorage))
-            .map(|d| {
+            .filter_map(|d| {
                 let mut mass_storage_device = USBMassStorageDevice {
                     device: Mutex::new(d.clone()),
                     sector_size: 0,
@@ -174,9 +174,11 @@ pub fn init_x86_64<'a>(
                     tag: Mutex::new(0),
                 };
 
-                mass_storage_device.initialize();
+                if !mass_storage_device.initialize() {
+                    return None;
+                };
 
-                Arc::new(mass_storage_device) as Arc<dyn BlockDevice>
+                Some(Arc::new(mass_storage_device) as Arc<dyn BlockDevice>)
             }),
     );
 

@@ -210,7 +210,7 @@ fn list_directory(str_ptr: isize, ptr: isize) -> isize {
         return -1;
     }
 
-    let path = match SCHEDULER.with_process(pid, |process| {
+    let mut path = match SCHEDULER.with_process(pid, |process| {
         let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
         copy_cstr_from_user(&mut address_space.mapper, str_ptr as *const u8, 256)
     }) {
@@ -219,13 +219,15 @@ fn list_directory(str_ptr: isize, ptr: isize) -> isize {
     };
 
     match SCHEDULER.with_process(pid, |process| -> isize {
+        if path.starts_with(".") {
+            path = path.replacen(".", &process.info.working_directory, 1);
+        }
+
         let Some(directory_list) = vfs_list_directory(&path) else {
-            println!("test1");
             return -1;
         };
 
         let Some(address_space) = process.address_space.as_mut() else {
-            println!("test2");
             return -1;
         };
 
@@ -766,6 +768,39 @@ fn getcwd(buf: isize) -> isize {
         .unwrap_or(-1)
 }
 
+fn chdir(buf: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+    if pid != 1 {
+        return -1;
+    }
+
+    if pid == 0 {
+        return 0;
+    }
+
+    SCHEDULER
+        .with_process(pid, |process| -> isize {
+            if let Some(address_space) = process.address_space.as_mut() {
+                let Ok(mut new_path) =
+                    copy_cstr_from_user(&mut address_space.mapper, buf as *const u8, 255)
+                else {
+                    return -1;
+                };
+
+                if new_path.starts_with(".") {
+                    new_path = new_path.replacen(".", &process.info.working_directory, 1);
+                }
+
+                process.info.working_directory = new_path;
+
+                return 0;
+            } else {
+                return -1;
+            }
+        })
+        .unwrap_or(-1)
+}
+
 #[allow(unused_variables)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_dispatch(
@@ -800,6 +835,7 @@ pub unsafe extern "C" fn syscall_dispatch(
                 return write_fd(arg0, arg1, arg2, arg3);
             }
         }
+        XUNIL_CHDIR => chdir(arg0),
         XUNIL_GETCWD => getcwd(arg0),
         XUNIL_GETDENTS64 => list_directory(arg0, arg1),
         XUNIL_OPEN => open(arg0, arg1),

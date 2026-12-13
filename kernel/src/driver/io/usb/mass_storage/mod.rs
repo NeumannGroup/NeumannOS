@@ -9,7 +9,7 @@ use crate::{
             xhci::{
                 device::XHCIDevice,
                 ring::wait_for_transfer_event,
-                trb::{TRB_IOC, data_trb},
+                trb::{TRB_IOC, normal_trb},
             },
         },
     },
@@ -102,11 +102,10 @@ impl USBMassStorageDevice {
             core::ptr::write_volatile(cbw_virt as *mut CommandBlockWrapper, cbw);
         }
 
-        device.bulk_out.enqueue(data_trb(
+        device.bulk_out.enqueue(normal_trb(
             cbw_phys,
             size_of::<CommandBlockWrapper>() as u32,
             TRB_IOC,
-            Some(false),
         ));
         device
             .regs
@@ -123,22 +122,16 @@ impl USBMassStorageDevice {
         dealloc_dma_frame(cbw_phys);
 
         if write {
-            device.bulk_out.enqueue(data_trb(
-                output_phys,
-                cbw.data_transfer_length,
-                TRB_IOC,
-                Some(false),
-            ));
+            device
+                .bulk_out
+                .enqueue(normal_trb(output_phys, cbw.data_transfer_length, TRB_IOC));
             device
                 .regs
                 .ring_doorbell(device.slot_id as u16, 2 * device.ep_out as u32);
         } else {
-            device.bulk_in.enqueue(data_trb(
-                output_phys,
-                cbw.data_transfer_length,
-                TRB_IOC,
-                Some(true),
-            ));
+            device
+                .bulk_in
+                .enqueue(normal_trb(output_phys, cbw.data_transfer_length, TRB_IOC));
             device
                 .regs
                 .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
@@ -151,9 +144,7 @@ impl USBMassStorageDevice {
             };
         }
 
-        device
-            .bulk_in
-            .enqueue(data_trb(status_phys, 13, TRB_IOC, Some(true)));
+        device.bulk_in.enqueue(normal_trb(status_phys, 13, TRB_IOC));
         device
             .regs
             .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);

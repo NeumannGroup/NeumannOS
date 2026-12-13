@@ -25,6 +25,14 @@ impl XHCIPortRegs {
     pub fn set_portsc(&self, data: u32) {
         self.write32(0x00, data)
     }
+
+    pub fn neutral_portsc(&self) -> u32 {
+        const RO: u32 = (1 << 0) | (1 << 3) | (0xF << 10) | (1 << 30);
+
+        const RWS: u32 = (0xF << 5) | (1 << 9) | (0x3 << 14) | (0x7 << 25);
+
+        self.portsc() & (RO | RWS)
+    }
 }
 
 #[derive(Clone, Copy)]
