@@ -55,8 +55,8 @@ jobs:
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
-          name: XunilOS-${{ matrix.karch }}.iso
-          path: XunilOS-${{ matrix.karch }}.iso
+          name: XunilOS-${{ matrix.karch }}.img
+          path: XunilOS-${{ matrix.karch }}.img
           if-no-files-found: error
 
   release:
@@ -75,12 +75,12 @@ jobs:
       - name: Download x86_64 ISO
         uses: actions/download-artifact@v4
         with:
-          name: XunilOS-x86_64.iso
+          name: XunilOS-x86_64.img
 
-      - name: Download aarch64 ISO
+      - name: Download aarch64 img
         uses: actions/download-artifact@v4
         with:
-          name: XunilOS-aarch64.iso
+          name: XunilOS-aarch64.img
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -91,7 +91,7 @@ jobs:
           body: |
             Automated release for commit [${{ github.sha }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
           files: |
-            XunilOS-x86_64.iso
-            XunilOS-aarch64.iso
+            XunilOS-x86_64.img
+            XunilOS-aarch64.img
           draft: false
           fail_on_unmatched_files: true

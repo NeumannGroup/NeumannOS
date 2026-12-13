@@ -1,4 +1,4 @@
-use crate::arch::arch::safe_lock;
+use crate::{arch::arch::safe_lock, util::wait_until};
 use x86_64::instructions::port::Port;
 
 pub static mut LAPIC_BASE: u64 = 0;
@@ -44,6 +44,18 @@ fn write_ccb(command_port: &mut Port<u8>, data_port: &mut Port<u8>, value: u8) {
     }
 }
 
+fn ps2_present() -> bool {
+    unsafe {
+        let mut cmd = Port::<u8>::new(0x64);
+        let mut data = Port::<u8>::new(0x60);
+        cmd.write(0xAB);
+        wait_until(|| cmd.read() & 1 != 0, 100_000)
+            && data.read() == 0x55
+            && wait_until(|| cmd.read() & 1 != 0, 100_000)
+            && data.read() == 0xAA
+    }
+}
+
 fn check_clear_and_write(command_port: &mut Port<u8>, inst: u8) {
     unsafe {
         wait_input_buffer_clear(command_port);
@@ -76,7 +88,11 @@ fn clear_and_expect_output(
     }
 }
 
-pub fn setup_kmi() -> u8 {
+pub fn setup_kmi() {
+    if !ps2_present() {
+        return;
+    }
+
     safe_lock(|| {
         let mut command_port: Port<u8> = Port::new(0x64);
         let mut data_port: Port<u8> = Port::new(0x60);
@@ -99,7 +115,7 @@ pub fn setup_kmi() -> u8 {
 
             if !write_and_expect_output(&mut command_port, &mut data_port, 0xA9, 0x00) {
                 // mouse test reply doesnt work!
-                return 1;
+                return;
             }
 
             // Reset Mouse
@@ -110,15 +126,15 @@ pub fn setup_kmi() -> u8 {
 
             if !clear_and_expect_output(&mut command_port, &mut data_port, 0xFA) {
                 // ACK
-                return 2;
+                return;
             }
             if !clear_and_expect_output(&mut command_port, &mut data_port, 0xAA) {
                 // Self-test passed
-                return 3;
+                return;
             }
             if !clear_and_expect_output(&mut command_port, &mut data_port, 0x00) {
                 // Mouse ID
-                return 4;
+                return;
             }
 
             // Enable data reporting
@@ -128,10 +144,10 @@ pub fn setup_kmi() -> u8 {
             data_port.write(0xF4);
 
             if !clear_and_expect_output(&mut command_port, &mut data_port, 0xFA) {
-                return 5; // ACK
+                return; // ACK
             }
 
-            return 6;
+            return;
         }
     })
 }

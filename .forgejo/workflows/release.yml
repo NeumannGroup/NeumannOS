@@ -63,7 +63,7 @@ jobs:
         uses: https://data.forgejo.org/actions/upload-artifact@v3
         with:
           name: ${{ matrix.karch }}
-          path: XunilOS-${{ matrix.karch }}.iso
+          path: XunilOS-${{ matrix.karch }}.img
           if-no-files-found: error
 
   release:
@@ -98,11 +98,11 @@ jobs:
           RELEASE_ID=$(curl -sf -X POST \
             -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
             "$API/repos/$REPO/releases" \
-            -d "{\"tag_name\":\"latest\",\"name\":\"Latest Release\",\"draft\":false,\"prerelease\":false,\"body\":\"Automated build for commit ${{ github.sha }}\n\n## Downloads\n- Aarch64: \`XunilOS-aarch64.iso\`\n- x86_64: \`XunilOS-x86_64.iso\`\"}" \
+            -d "{\"tag_name\":\"latest\",\"name\":\"Latest Release\",\"draft\":false,\"prerelease\":false,\"body\":\"Automated build for commit ${{ github.sha }}\n\n## Downloads\n- Aarch64: \`XunilOS-aarch64.img\`\n- x86_64: \`XunilOS-x86_64.img\`\"}" \
             | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 
-          for FILE in downloads/aarch64/XunilOS-aarch64.iso \
-                      downloads/x86_64/XunilOS-x86_64.iso; do
+          for FILE in downloads/aarch64/XunilOS-aarch64.img \
+                      downloads/x86_64/XunilOS-x86_64.img; do
             curl -sf -X POST \
               -H "Authorization: token $TOKEN" -H "Content-Type: application/octet-stream" \
               "$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename $FILE)" \

@@ -2,6 +2,5 @@
 /.zed
 /edk2-ovmf
 /img_content
-*.iso
+*.img
 *.hdd
-disk.img
