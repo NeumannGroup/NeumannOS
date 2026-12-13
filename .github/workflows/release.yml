@@ -31,13 +31,13 @@ jobs:
             binutils-aarch64-linux-gnu \
             libc6-dev-amd64-cross \
             libc6-dev-arm64-cross \
-            xorriso \
             curl \
             ccache \
             mold \
-            qemu-utils \
             gdisk \
-            e2fsprogs
+            e2fsprogs \
+            dosfstools \
+            mtools
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
