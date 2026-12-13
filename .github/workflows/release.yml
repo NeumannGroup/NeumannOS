@@ -83,13 +83,15 @@ jobs:
           name: XunilOS-aarch64.iso
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: commit-${{ github.sha }}
+          target_commitish: ${{ github.sha }}
           name: Commit ${{ github.sha }}
           body: |
             Automated release for commit [${{ github.sha }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
           files: |
             XunilOS-x86_64.iso
             XunilOS-aarch64.iso
+          draft: false
           fail_on_unmatched_files: true
