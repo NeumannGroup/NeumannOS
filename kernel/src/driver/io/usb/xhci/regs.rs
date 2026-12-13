@@ -72,6 +72,10 @@ impl XHCIRegs {
         self.read32(0x04)
     }
 
+    pub fn hcsparams2(&self) -> u32 {
+        self.read32(0x08)
+    }
+
     pub fn hccparams(&self) -> u32 {
         self.read32(0x10)
     }

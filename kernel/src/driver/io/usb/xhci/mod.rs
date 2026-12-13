@@ -1,16 +1,19 @@
-use core::{hint::spin_loop, mem::transmute};
+use core::{hint::spin_loop, mem::transmute, sync::atomic::Ordering};
 
 use alloc::{sync::Arc, vec::Vec};
 use spin::mutex::Mutex;
 
 use crate::{
-    arch::arch::PageTable,
+    arch::{
+        arch::{HHDM_OFFSET, PageTable},
+        x86_64::paging::allocate_contagious_frames,
+    },
     driver::io::{
         pci::{PCIBar, PCIDevice, enable_memory_and_bus_master},
         usb::xhci::{
             context::{
-                DeviceCtx, EP_STATE_MASK, EP_STATE_RUNNING, EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT,
-                EpCtx, InputControlCtx, SlotCtx, set_slot_device_context,
+                EP_STATE_MASK, EP_STATE_RUNNING, EP_TYPE_BULK_IN, EP_TYPE_BULK_OUT, EpCtx,
+                InputControlCtx, SlotCtx, set_slot_device_context,
             },
             device::XHCIDevice,
             event::{CompletionCode, XHCIEvent},
@@ -48,9 +51,10 @@ pub struct XHCIController {
     pub max_ports: u8,
     pub command_ring: Ring,
     pub event_ring: Arc<Mutex<Ring>>,
-    pub dcba_phys: u64,
-    pub dcba_virt: u64,
+    pub dcbaa_phys: u64,
+    pub dcbaa_virt: u64,
     pub devices: Vec<XHCIDevice>,
+    pub stride: u8,
 }
 
 impl XHCIController {
@@ -132,6 +136,9 @@ impl XHCIController {
         self.max_slots = hcsparams1 as u8;
         self.max_ports = (hcsparams1 >> 24) as u8;
 
+        let hccparams = self.regs.hccparams();
+        self.stride = if (hccparams >> 2) & 1 != 0 { 64 } else { 32 };
+
         let mut frames: [(u64, *mut u8); 4] = [(0, 0 as *mut u8); 4];
         for n in 0..4 {
             if let Some(frame) = alloc_dma_frame() {
@@ -148,7 +155,7 @@ impl XHCIController {
         let (command_ring_phys, command_ring_virt) = frames[0];
         let (event_ring_phys, event_ring_virt) = frames[1];
         let (erst_phys, erst_virt) = frames[2];
-        let (dcba_phys, dcba_virt) = frames[3];
+        let (dcbaa_phys, dcbaa_virt) = frames[3];
 
         self.command_ring = Ring::new(command_ring_phys, command_ring_virt as u64, 256);
         self.event_ring = Arc::new(Mutex::new(Ring::new_event(
@@ -162,10 +169,11 @@ impl XHCIController {
             core::ptr::write((erst_virt as u64 + 8) as *mut u64, 256);
         };
 
-        self.dcba_phys = dcba_phys;
-        self.dcba_virt = dcba_virt as u64;
+        self.dcbaa_phys = dcbaa_phys;
+        self.dcbaa_virt = dcbaa_virt as u64;
 
-        self.regs.set_dcbaap(dcba_phys);
+        self.setup_scratchpad_buf();
+        self.regs.set_dcbaap(dcbaa_phys);
         self.regs.set_crcr(command_ring_phys | 1);
         self.regs.set_config(self.max_slots as u32);
         self.regs.set_erstsz(1);
@@ -232,6 +240,39 @@ impl XHCIController {
 
             self.initialize_port(i, port);
         }
+    }
+
+    pub fn setup_scratchpad_buf(&self) -> bool {
+        let hcs2 = self.regs.hcsparams2();
+        let high = (hcs2 >> 21) & 0x1F;
+        let low = (hcs2 >> 27) & 0x1F;
+        let count = (high << 5) | low;
+
+        if count == 0 {
+            return true;
+        }
+
+        let Some(addr_array_start) = allocate_contagious_frames(((count as u64 * 8) + 4095) / 4096)
+        else {
+            return false;
+        };
+
+        for n in 0..count {
+            let Some((phys, _)) = alloc_dma_frame() else {
+                return false;
+            };
+
+            unsafe {
+                *(((addr_array_start + HHDM_OFFSET.load(Ordering::Relaxed)) as *mut u64)
+                    .add(n as usize)) = phys;
+            }
+        }
+
+        unsafe {
+            *(self.dcbaa_virt as *mut u64) = addr_array_start;
+        }
+
+        return true;
     }
 
     pub fn command_transfer(
@@ -386,36 +427,25 @@ impl XHCIController {
             _ => 64,
         };
 
-        let mut eps = [EpCtx::default(); 31];
-        eps[0] = EpCtx {
-            ep_info: 0,
-            ep_info2: (4 << 3) | ((max_packet_size as u32) << 16) | (3 << 1), // control EP type, Error count = 3
-            deq_ptr: transfer_ring_phys | 1,
-            tx_info: max_packet_size as u32,
-            reserved: [0u32; 3],
-        };
-
         unsafe {
-            core::ptr::write(
-                input_ctx_virt as *mut DeviceCtx,
-                DeviceCtx {
-                    input_control: InputControlCtx {
-                        drop_flags: 0,
-                        add_flags: 0b11,
-                        reserved: [0u32; 6],
-                    },
-                    slot: SlotCtx {
-                        dev_info: ((device_speed & 0xF) << 20) | (1 << 27),
-                        dev_info2: ((index as u32 + 1) << 16),
-                        tt_info: 0,
-                        dev_state: 0,
-                        reserved: [0u32; 4],
-                    },
-                    eps,
-                },
-            )
+            let input = input_ctx_virt as *mut u8;
+            let control = &mut *(input as *mut InputControlCtx);
+            let slot = &mut *(input.add(self.stride as usize) as *mut SlotCtx);
+            let ep0 = &mut *(input.add(self.stride as usize * 2) as *mut EpCtx);
+
+            control.drop_flags = 0;
+            control.add_flags = 0b11;
+            slot.dev_info = ((device_speed & 0xF) << 20) | (1 << 27);
+            slot.dev_info2 = (index as u32 + 1) << 16;
+            *ep0 = EpCtx {
+                ep_info: 0,
+                ep_info2: (4 << 3) | ((max_packet_size as u32) << 16) | (3 << 1), // control EP type, Error count = 3
+                deq_ptr: transfer_ring_phys | 1,
+                tx_info: max_packet_size as u32,
+                reserved: [0u32; 3],
+            };
         }
-        set_slot_device_context(self.dcba_virt, enabled_slot_id, output_ctx_phys);
+        set_slot_device_context(self.dcbaa_virt, enabled_slot_id, output_ctx_phys);
 
         let mut device_addr: u8 = 0;
         if !self.general_command(
@@ -435,7 +465,7 @@ impl XHCIController {
 
         let base = output_ctx_virt as *const u8;
         unsafe {
-            let ep0 = (base.add(32)) as *const EpCtx;
+            let ep0 = (base.add(self.stride as usize)) as *const EpCtx;
             if (*ep0).ep_info & EP_STATE_MASK != EP_STATE_RUNNING {
                 println!("Port {} error: EP0 is not running", index);
                 return;
@@ -527,6 +557,8 @@ impl XHCIController {
         let mut bulk_out = 0;
         let mut bulk_in_packet_size = 0;
         let mut bulk_out_packet_size = 0;
+        let mut bulk_in_max_burst = 0;
+        let mut bulk_out_max_burst = 0;
 
         loop {
             if n >= configuration_desc_length {
@@ -579,10 +611,26 @@ impl XHCIController {
                             1 => {
                                 bulk_in = ep_num;
                                 bulk_in_packet_size = packet_size;
+                                if device_speed >= 4 {
+                                    num_endpoints -= 1;
+                                    n += length as u32;
+                                    bulk_in_max_burst = device_config[(n + 2) as usize];
+                                    continue; // skip the extra n +=, already applied
+                                } else {
+                                    bulk_in_max_burst = 0;
+                                }
                             }
                             0 => {
                                 bulk_out = ep_num;
                                 bulk_out_packet_size = packet_size;
+                                if device_speed >= 4 {
+                                    num_endpoints -= 1;
+                                    n += length as u32;
+                                    bulk_out_max_burst = device_config[(n + 2) as usize];
+                                    continue; // skip the extra n +=, already applied
+                                } else {
+                                    bulk_out_max_burst = 0;
+                                }
                             }
                             _ => {}
                         };
@@ -645,27 +693,39 @@ impl XHCIController {
         };
 
         unsafe {
-            (*(input_ctx_virt as *mut DeviceCtx))
-                .input_control
-                .add_flags =
+            let input = input_ctx_virt as *mut u8;
+            let control = &mut *(input as *mut InputControlCtx);
+            let slot = &mut *(input.add(self.stride as usize) as *mut SlotCtx);
+            control.add_flags =
                 0b01 | 1 << (2 * (bulk_in as u32) + 1) | (1 << (2 * (bulk_out as u32)));
-            (*(input_ctx_virt as *mut DeviceCtx)).slot = *(output_ctx_virt as *const SlotCtx);
 
+            *slot = *(output_ctx_virt as *const SlotCtx);
             let last_ctx = core::cmp::max(2 * bulk_in as usize + 1, 2 * bulk_out as usize);
+            slot.dev_info = (slot.dev_info & !(0x1F << 27)) | ((last_ctx as u32) << 27);
 
-            let ctx = &mut (*(input_ctx_virt as *mut DeviceCtx));
-            ctx.slot.dev_info = (ctx.slot.dev_info & !(0x1F << 27)) | ((last_ctx as u32) << 27);
-            (*(input_ctx_virt as *mut DeviceCtx)).eps[2 * bulk_in as usize] = EpCtx {
+            let in_dci = 2 * bulk_in as usize + 1;
+            let out_dci = 2 * bulk_out as usize;
+
+            let ep_ctx_in = input.add((in_dci + 1) * self.stride as usize) as *mut EpCtx;
+            let ep_ctx_out = input.add((out_dci + 1) * self.stride as usize) as *mut EpCtx;
+
+            *ep_ctx_in = EpCtx {
                 ep_info: 0,
-                ep_info2: EP_TYPE_BULK_IN | ((bulk_in_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
+                ep_info2: EP_TYPE_BULK_IN
+                    | ((bulk_in_packet_size as u32) << 16)
+                    | ((bulk_in_max_burst as u32) << 8)
+                    | (3 << 1), // bulk in EP type, Error count = 3
                 deq_ptr: bulk_in_ring_phys | 1,
                 tx_info: bulk_in_packet_size as u32,
                 reserved: [0u32; 3],
             };
 
-            (*(input_ctx_virt as *mut DeviceCtx)).eps[2 * bulk_out as usize - 1] = EpCtx {
+            *ep_ctx_out = EpCtx {
                 ep_info: 0,
-                ep_info2: EP_TYPE_BULK_OUT | ((bulk_out_packet_size as u32) << 16) | (3 << 1), // bulk in EP type, Error count = 3
+                ep_info2: EP_TYPE_BULK_OUT
+                    | ((bulk_out_packet_size as u32) << 16)
+                    | ((bulk_out_max_burst as u32) << 8)
+                    | (3 << 1), // bulk in EP type, Error count = 3
                 deq_ptr: bulk_out_ring_phys | 1,
                 tx_info: bulk_out_packet_size as u32,
                 reserved: [0u32; 3],
@@ -687,8 +747,9 @@ impl XHCIController {
 
         let base = output_ctx_virt as *const u8;
         unsafe {
-            let ep_in = (base.add(32 * (2 * bulk_in as usize + 1))) as *const EpCtx;
-            let ep_out = (base.add(32 * (2 * bulk_out as usize))) as *const EpCtx;
+            let ep_in =
+                (base.add(self.stride as usize * (2 * bulk_in as usize + 1))) as *const EpCtx;
+            let ep_out = (base.add(self.stride as usize * (2 * bulk_out as usize))) as *const EpCtx;
 
             if (*ep_in).ep_info & EP_STATE_MASK != EP_STATE_RUNNING
                 || (*ep_out).ep_info & EP_STATE_MASK != EP_STATE_RUNNING

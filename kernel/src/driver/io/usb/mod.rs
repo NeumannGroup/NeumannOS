@@ -56,9 +56,10 @@ pub fn discover_xhci(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
                             trb_count: 0,
                             has_link: false,
                         })),
-                        dcba_phys: 0,
-                        dcba_virt: 0,
+                        dcbaa_phys: 0,
+                        dcbaa_virt: 0,
                         devices: Vec::new(),
+                        stride: 32,
                     };
 
                     if !xhci_controller.initialize(mapper) {
