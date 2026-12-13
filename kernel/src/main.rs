@@ -264,7 +264,7 @@ fn run_init() {
     const SEEK_CUR: i32 = 1;
     const SEEK_END: i32 = 2;
 
-    let fd = vfs_open("/bin/init", "r");
+    let fd = vfs_open("/boot/init", "r");
     vfs_lseek(fd, 0, SEEK_END);
     let init_elf_size = vfs_lseek(fd, 0, SEEK_CUR);
     if init_elf_size < 0 {
@@ -280,6 +280,7 @@ fn run_init() {
     }
 
     run_elf(
+        0,
         unsafe { &*file_content.cast_slice(init_elf_size as usize) },
         false,
         true,

@@ -53,5 +53,7 @@ pub trait FileSystem {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, FSError>;
     fn write_file(&self, path: &str, data: &[u8]) -> Result<usize, FSError>;
     fn list_directory(&self, path: &str) -> Result<Vec<DirEntry>, FSError>;
+    fn create_directory(&self, path: &str) -> Result<(), FSError>;
+    fn stat(&self, path: &str) -> Result<Vec<u8>, FSError>;
     fn exists(&self, path: &str) -> bool;
 }

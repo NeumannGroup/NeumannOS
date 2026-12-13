@@ -1,6 +1,6 @@
 use core::sync::atomic::Ordering;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use crate::{
     arch::arch::GLOBAL_TICK_COUNT, driver::io::input::InputEvent, mm::address_space::AddressSpace,
@@ -19,6 +19,7 @@ pub struct ProcessInfo {
     pub exit_code: isize,
     pub parent: usize,
     pub wake_tick: Option<u64>,
+    pub working_directory: String,
 }
 
 pub struct Process {
@@ -38,6 +39,7 @@ pub struct Process {
 }
 impl Process {
     pub fn new(
+        parent: usize,
         pid: u64,
         user_entry: u64,
         stack_top: u64,
@@ -59,8 +61,9 @@ impl Process {
             user_entry,
             info: ProcessInfo {
                 exit_code: 0,
-                parent: 0,
+                parent,
                 wake_tick: None,
+                working_directory: String::new(),
             },
             in_ready_queue: false,
         }

@@ -618,6 +618,14 @@ impl FileSystem for Ext2FileSystem {
         Ok(entries)
     }
 
+    fn create_directory(&self, path: &str) -> Result<(), FSError> {
+        Err(FSError::PermissionDenied)
+    }
+
+    fn stat(&self, path: &str) -> Result<Vec<u8>, FSError> {
+        Err(FSError::PermissionDenied)
+    }
+
     fn exists(&self, path: &str) -> bool {
         match self.traverse_filesystem_tree(path) {
             Ok(_) => true,

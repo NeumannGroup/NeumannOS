@@ -95,6 +95,8 @@ pub fn initialize_blockdevice(block_device: Arc<dyn BlockDevice>, block_device_n
                         Arc::new(filesystem),
                         if partition.name == "root" {
                             "/".to_string()
+                        } else if partition.name == "boot" {
+                            "/boot".to_string()
                         } else {
                             if vfs
                                 .filesystems

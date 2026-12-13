@@ -71,30 +71,34 @@ impl Scheduler {
 impl Locked<Scheduler> {
     pub fn spawn_process(
         &self,
+        parent: u64,
         entry_point: u64,
         stack_top: u64,
         kernel_stack_top: u64,
         heap_base: u64,
     ) -> Option<u64> {
-        let mut guard = safe_lock(|| self.lock());
-        let pid = guard.next_pid;
-        guard.next_pid += 1;
-        let process = Process::new(
-            pid,
-            entry_point,
-            stack_top,
-            kernel_stack_top,
-            heap_base,
-            heap_base,
-        );
-        guard.processes.insert(pid, process);
+        safe_lock(|| {
+            let mut guard = self.lock();
+            let pid = guard.next_pid;
+            guard.next_pid += 1;
+            let process = Process::new(
+                parent as usize,
+                pid,
+                entry_point,
+                stack_top,
+                kernel_stack_top,
+                heap_base,
+                heap_base,
+            );
+            guard.processes.insert(pid, process);
 
-        if let Some(new_process) = guard.processes.get_mut(&pid) {
-            new_process.in_ready_queue = true;
-        }
-        guard.ready_queue.push_back(pid);
+            if let Some(new_process) = guard.processes.get_mut(&pid) {
+                new_process.in_ready_queue = true;
+            }
+            guard.ready_queue.push_back(pid);
 
-        Some(pid)
+            Some(pid)
+        })
     }
 
     pub fn switch_next(&self, should_swapgs: bool) -> bool {

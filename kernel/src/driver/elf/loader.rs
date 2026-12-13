@@ -103,7 +103,7 @@ pub fn load_file(mapper: &mut PageTable, elf_bytes: &[u8]) -> (*const u8, u64) {
     };
 }
 
-pub fn run_elf(file_bytes: &[u8], should_swapgs: bool, switch_to: bool) {
+pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: bool) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("msr daifset, #2")
@@ -147,6 +147,7 @@ pub fn run_elf(file_bytes: &[u8], should_swapgs: bool, switch_to: bool) {
         #[allow(static_mut_refs)]
         let process_pid = SCHEDULER
             .spawn_process(
+                parent,
                 entry_point as u64,
                 stack_top,
                 next_kstack(unsafe { KERNEL_MAPPER.get_mut().as_mut().unwrap() }),

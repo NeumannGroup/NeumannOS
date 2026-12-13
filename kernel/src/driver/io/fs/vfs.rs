@@ -28,6 +28,18 @@ pub fn get_recursive_structure(path: &str) -> Vec<&str> {
     return recursive_structure;
 }
 
+fn strip_mount_prefix<'a>(path: &'a str, mount: &str) -> &'a str {
+    if mount == "/" {
+        return path;
+    }
+
+    match path.strip_prefix(mount) {
+        Some(rest) if rest.is_empty() => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
 pub struct VFS {
     files: Vec<FILE>,
     next_fd: i64,
@@ -49,9 +61,13 @@ impl VFS {
     }
 
     pub fn get_filesystem(&self, path: &str) -> Option<Arc<dyn FileSystem>> {
+        self.get_filesystem_with_mount(path).map(|(_, fs)| fs)
+    }
+
+    fn get_filesystem_with_mount(&self, path: &str) -> Option<(String, Arc<dyn FileSystem>)> {
         for mount_path in get_recursive_structure(path) {
             if let Some(filesystem) = self.filesystems.get(mount_path) {
-                return Some(filesystem.clone());
+                return Some((mount_path.to_string(), filesystem.clone()));
             }
         }
 
@@ -59,12 +75,12 @@ impl VFS {
     }
 
     fn list_directory(&mut self, path: &str) -> Option<Vec<DirEntry>> {
-        let fs = match self.get_filesystem(path) {
-            Some(fs) => fs,
+        let (mount, fs) = match self.get_filesystem_with_mount(path) {
+            Some(pair) => pair,
             None => return None,
         };
 
-        if let Some(directory_list) = fs.list_directory(path).ok() {
+        if let Some(directory_list) = fs.list_directory(strip_mount_prefix(path, &mount)).ok() {
             return Some(directory_list);
         } else {
             return None;
@@ -72,8 +88,8 @@ impl VFS {
     }
 
     fn open(&mut self, path: &str, mode: &str) -> i64 {
-        let fs = match self.get_filesystem(path) {
-            Some(fs) => fs,
+        let (mount, fs) = match self.get_filesystem_with_mount(path) {
+            Some(pair) => pair,
             None => return -1,
         };
 
@@ -93,7 +109,7 @@ impl VFS {
         let fd = self.next_fd;
         self.next_fd += 1;
 
-        let data = match fs.read_file(path) {
+        let data = match fs.read_file(strip_mount_prefix(path, &mount)) {
             Ok(data) => data,
             Err(_) => return -1,
         };
@@ -188,12 +204,12 @@ impl VFS {
             file.path.clone()
         };
 
-        let fs = self.get_filesystem(&path)?;
+        let (mount, fs) = self.get_filesystem_with_mount(&path)?;
 
         let file = self.files.iter_mut().find(|f| f.fd == fd)?;
         file.data.extend_from_slice(data);
         file.size = file.data.len();
-        fs.write_file(&file.path, &file.data);
+        fs.write_file(strip_mount_prefix(&file.path, &mount), &file.data);
 
         Some(data.len())
     }

@@ -58,6 +58,7 @@ pub const LINUX_EXECVE: usize = 59;
 pub const LINUX_EXIT: usize = 60;
 pub const LINUX_WAIT4: usize = 61;
 pub const LINUX_KILL: usize = 62;
+pub const LINUX_GETCWD: usize = 79;
 pub const LINUX_CHDIR: usize = 80;
 pub const LINUX_MKDIR: usize = 83;
 pub const LINUX_UNLINK: usize = 87;
@@ -80,6 +81,7 @@ pub const XUNIL_EXECVE: usize = 560 + 59;
 pub const XUNIL_EXIT: usize = 560 + 60;
 pub const XUNIL_WAIT4: usize = 560 + 61;
 pub const XUNIL_KILL: usize = 560 + 62;
+pub const XUNIL_GETCWD: usize = 560 + 79;
 pub const XUNIL_CHDIR: usize = 560 + 80;
 pub const XUNIL_MKDIR: usize = 560 + 83;
 pub const XUNIL_UNLINK: usize = 560 + 87;
@@ -463,7 +465,7 @@ pub fn exec(arg0: isize) -> isize {
         return -1;
     }
 
-    run_elf(&buf, true, false);
+    run_elf(pid, &buf, true, false);
     0
 }
 
@@ -733,6 +735,37 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
         .unwrap_or(-1)
 }
 
+fn getcwd(buf: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+    if pid != 1 {
+        return -1;
+    }
+
+    if pid == 0 {
+        return 0;
+    }
+
+    SCHEDULER
+        .with_process(pid, |process| -> isize {
+            if let Some(address_space) = process.address_space.as_mut() {
+                if copy_cstr_to_user(
+                    &mut address_space.mapper,
+                    process.info.working_directory.clone(),
+                    buf as *mut u8,
+                )
+                .is_err()
+                {
+                    return -1;
+                };
+
+                return 0;
+            } else {
+                return -1;
+            }
+        })
+        .unwrap_or(-1)
+}
+
 #[allow(unused_variables)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_dispatch(
@@ -762,12 +795,12 @@ pub unsafe extern "C" fn syscall_dispatch(
                         print!("{}", *byte as char);
                     }
                 }
+                return len as isize;
             } else {
-                write_fd(arg0, arg1, arg2, arg3);
+                return write_fd(arg0, arg1, arg2, arg3);
             }
-
-            0
         }
+        XUNIL_GETCWD => getcwd(arg0),
         XUNIL_GETDENTS64 => list_directory(arg0, arg1),
         XUNIL_OPEN => open(arg0, arg1),
         XUNIL_CLOSE => close(arg0),
