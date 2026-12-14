@@ -14,14 +14,14 @@ pub struct GPTPartitionTable {
     pub partitions: Vec<Partition>,
 }
 
-fn le_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b[off..off + 4].try_into().ok()?))
 }
-fn le_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+fn le_u64(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b[off..off + 8].try_into().ok()?))
 }
-fn le_u128(b: &[u8], off: usize) -> u128 {
-    u128::from_le_bytes(b[off..off + 16].try_into().unwrap())
+fn le_u128(b: &[u8], off: usize) -> Option<u128> {
+    Some(u128::from_le_bytes(b[off..off + 16].try_into().ok()?))
 }
 
 fn read_utf16le(b: &[u8], off: usize) -> String {
@@ -56,11 +56,21 @@ pub fn find_gpt<B: BlockDevice + ?Sized>(block_device: &B) -> Option<GPTPartitio
         return None;
     }
 
-    let revision = le_u32(buffer.as_slice(), 0x8);
-    let guid = le_u128(buffer.as_slice(), 0x38);
-    let partition_entry_lba_start = le_u64(buffer.as_slice(), 0x48);
-    let partition_entry_count = le_u32(buffer.as_slice(), 0x50);
-    let partition_entry_size = le_u32(buffer.as_slice(), 0x54);
+    let Some(revision) = le_u32(buffer.as_slice(), 0x8) else {
+        return None;
+    };
+    let Some(guid) = le_u128(buffer.as_slice(), 0x38) else {
+        return None;
+    };
+    let Some(partition_entry_lba_start) = le_u64(buffer.as_slice(), 0x48) else {
+        return None;
+    };
+    let Some(partition_entry_count) = le_u32(buffer.as_slice(), 0x50) else {
+        return None;
+    };
+    let Some(partition_entry_size) = le_u32(buffer.as_slice(), 0x54) else {
+        return None;
+    };
 
     if partition_entry_count == 0 {
         println!("Partition entry count is 0");
@@ -78,17 +88,17 @@ pub fn find_gpt<B: BlockDevice + ?Sized>(block_device: &B) -> Option<GPTPartitio
 
     for n in 0..partition_entry_count {
         let partition_entry_base = (n * partition_entry_size) as usize;
-        let unique_partition_guid = le_u128(buffer.as_slice(), 0x10);
-        let start = le_u64(entries_buf.as_slice(), partition_entry_base + 0x20);
-        let end = le_u64(entries_buf.as_slice(), partition_entry_base + 0x28);
+        let unique_partition_guid = le_u128(buffer.as_slice(), 0x10)?;
+        let start = le_u64(entries_buf.as_slice(), partition_entry_base + 0x20)?;
+        let end = le_u64(entries_buf.as_slice(), partition_entry_base + 0x28)?;
 
         if unique_partition_guid == 0 || start == 0 || end == 0 {
             continue;
         }
 
         partitions.push(Partition {
-            partition_type_guid: le_u128(entries_buf.as_slice(), partition_entry_base + 0x0),
-            unique_partition_guid: le_u128(entries_buf.as_slice(), partition_entry_base + 0x10),
+            partition_type_guid: le_u128(entries_buf.as_slice(), partition_entry_base + 0x0)?,
+            unique_partition_guid: le_u128(entries_buf.as_slice(), partition_entry_base + 0x10)?,
             start,
             end,
             name: read_utf16le(&entries_buf.as_slice(), partition_entry_base + 0x38),

@@ -18,22 +18,22 @@ enum Ext2InodeType {
     UnixSocket = 0xC000,
 }
 
-pub fn read_u32_from_offset(buf: &[u8], off: &mut usize) -> u32 {
-    let value = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
+pub fn read_u32_from_offset(buf: &[u8], off: &mut usize) -> Option<u32> {
+    let value = u32::from_le_bytes(buf[*off..*off + 4].try_into().ok()?);
     *off += 4;
-    return value;
+    return Some(value);
 }
 
-pub fn read_u16_from_offset(buf: &[u8], off: &mut usize) -> u16 {
-    let value = u16::from_le_bytes(buf[*off..*off + 2].try_into().unwrap());
+pub fn read_u16_from_offset(buf: &[u8], off: &mut usize) -> Option<u16> {
+    let value = u16::from_le_bytes(buf[*off..*off + 2].try_into().ok()?);
     *off += 2;
-    return value;
+    return Some(value);
 }
 
-pub fn read_u8_from_offset(buf: &[u8], off: &mut usize) -> u8 {
-    let value = u8::from_le_bytes(buf[*off..*off + 1].try_into().unwrap());
+pub fn read_u8_from_offset(buf: &[u8], off: &mut usize) -> Option<u8> {
+    let value = u8::from_le_bytes(buf[*off..*off + 1].try_into().ok()?);
     *off += 1;
-    return value;
+    return Some(value);
 }
 
 pub fn read_raw_bytes_from_disk(
@@ -109,40 +109,40 @@ struct Ext2Inode {
 }
 
 impl Ext2Inode {
-    fn from_byte_array(byte_array: &mut [u8]) -> Self {
+    fn from_byte_array(byte_array: &mut [u8]) -> Option<Self> {
         let mut off = 0;
-        Self {
-            i_mode: read_u16_from_offset(byte_array, &mut off),
-            i_uid: read_u16_from_offset(byte_array, &mut off),
-            i_size: read_u32_from_offset(byte_array, &mut off),
-            i_atime: read_u32_from_offset(byte_array, &mut off),
-            i_ctime: read_u32_from_offset(byte_array, &mut off),
-            i_mtime: read_u32_from_offset(byte_array, &mut off),
-            i_dtime: read_u32_from_offset(byte_array, &mut off),
-            i_gid: read_u16_from_offset(byte_array, &mut off),
-            i_links_count: read_u16_from_offset(byte_array, &mut off),
-            i_blocks: read_u32_from_offset(byte_array, &mut off),
-            i_flags: read_u32_from_offset(byte_array, &mut off),
-            i_osd1: read_u32_from_offset(byte_array, &mut off),
+        Some(Self {
+            i_mode: read_u16_from_offset(byte_array, &mut off)?,
+            i_uid: read_u16_from_offset(byte_array, &mut off)?,
+            i_size: read_u32_from_offset(byte_array, &mut off)?,
+            i_atime: read_u32_from_offset(byte_array, &mut off)?,
+            i_ctime: read_u32_from_offset(byte_array, &mut off)?,
+            i_mtime: read_u32_from_offset(byte_array, &mut off)?,
+            i_dtime: read_u32_from_offset(byte_array, &mut off)?,
+            i_gid: read_u16_from_offset(byte_array, &mut off)?,
+            i_links_count: read_u16_from_offset(byte_array, &mut off)?,
+            i_blocks: read_u32_from_offset(byte_array, &mut off)?,
+            i_flags: read_u32_from_offset(byte_array, &mut off)?,
+            i_osd1: read_u32_from_offset(byte_array, &mut off)?,
             i_block: {
                 let mut block_list: [u32; 15] = [0u32; 15];
 
                 for n in 0..15 {
-                    block_list[n] = read_u32_from_offset(byte_array, &mut off)
+                    block_list[n] = read_u32_from_offset(byte_array, &mut off)?
                 }
 
                 block_list
             },
-            i_generation: read_u32_from_offset(byte_array, &mut off),
-            i_file_acl: read_u32_from_offset(byte_array, &mut off),
-            i_dir_acl: read_u32_from_offset(byte_array, &mut off),
-            i_faddr: read_u32_from_offset(byte_array, &mut off),
+            i_generation: read_u32_from_offset(byte_array, &mut off)?,
+            i_file_acl: read_u32_from_offset(byte_array, &mut off)?,
+            i_dir_acl: read_u32_from_offset(byte_array, &mut off)?,
+            i_faddr: read_u32_from_offset(byte_array, &mut off)?,
             i_osd2: {
-                let osd2 = byte_array[off..off + 12].try_into().unwrap();
+                let osd2 = byte_array[off..off + 12].try_into().ok()?;
                 off += 12;
                 osd2
             },
-        }
+        })
     }
 
     fn to_byte_array(&self) -> Vec<u8> {
@@ -209,22 +209,22 @@ struct BlockGroupDescriptor {
 }
 
 impl BlockGroupDescriptor {
-    fn from_byte_array(byte_array: &mut [u8]) -> Self {
+    fn from_byte_array(byte_array: &mut [u8]) -> Option<Self> {
         let mut off = 0;
-        Self {
-            bg_block_bitmap: read_u32_from_offset(byte_array, &mut off),
-            bg_inode_bitmap: read_u32_from_offset(byte_array, &mut off),
-            bg_inode_table: read_u32_from_offset(byte_array, &mut off),
-            bg_free_blocks_count: read_u16_from_offset(byte_array, &mut off),
-            bg_free_inodes_count: read_u16_from_offset(byte_array, &mut off),
-            bg_used_dirs_count: read_u16_from_offset(byte_array, &mut off),
-            bg_pad: read_u16_from_offset(byte_array, &mut off),
+        Some(Self {
+            bg_block_bitmap: read_u32_from_offset(byte_array, &mut off)?,
+            bg_inode_bitmap: read_u32_from_offset(byte_array, &mut off)?,
+            bg_inode_table: read_u32_from_offset(byte_array, &mut off)?,
+            bg_free_blocks_count: read_u16_from_offset(byte_array, &mut off)?,
+            bg_free_inodes_count: read_u16_from_offset(byte_array, &mut off)?,
+            bg_used_dirs_count: read_u16_from_offset(byte_array, &mut off)?,
+            bg_pad: read_u16_from_offset(byte_array, &mut off)?,
             bg_reserved: {
-                let reserved = byte_array[off..off + 12].try_into().unwrap();
+                let reserved = byte_array[off..off + 12].try_into().ok()?;
                 off += 12;
                 reserved
             },
-        }
+        })
     }
 
     fn to_byte_array(&self) -> Vec<u8> {
@@ -291,36 +291,36 @@ struct Ext2Superblock {
 }
 
 impl Ext2Superblock {
-    fn from_byte_array(byte_array: &mut [u8]) -> Self {
+    fn from_byte_array(byte_array: &mut [u8]) -> Option<Self> {
         let mut off = 0;
-        Self {
-            s_inodes_count: read_u32_from_offset(byte_array, &mut off),
-            s_blocks_count: read_u32_from_offset(byte_array, &mut off),
-            s_r_blocks_count: read_u32_from_offset(byte_array, &mut off),
-            s_free_blocks_count: read_u32_from_offset(byte_array, &mut off),
-            s_free_inodes_count: read_u32_from_offset(byte_array, &mut off),
-            s_first_data_block: read_u32_from_offset(byte_array, &mut off),
-            s_log_block_size: read_u32_from_offset(byte_array, &mut off),
-            s_log_frag_size: read_u32_from_offset(byte_array, &mut off),
-            s_blocks_per_group: read_u32_from_offset(byte_array, &mut off),
-            s_frags_per_group: read_u32_from_offset(byte_array, &mut off),
-            s_inodes_per_group: read_u32_from_offset(byte_array, &mut off),
-            s_mtime: read_u32_from_offset(byte_array, &mut off),
-            s_wtime: read_u32_from_offset(byte_array, &mut off),
-            s_mnt_count: read_u16_from_offset(byte_array, &mut off),
-            s_max_mnt_count: read_u16_from_offset(byte_array, &mut off),
-            s_magic: read_u16_from_offset(byte_array, &mut off),
-            s_state: read_u16_from_offset(byte_array, &mut off),
-            s_errors: read_u16_from_offset(byte_array, &mut off),
-            s_minor_rev_level: read_u16_from_offset(byte_array, &mut off),
-            s_lastcheck: read_u32_from_offset(byte_array, &mut off),
-            s_checkinterval: read_u32_from_offset(byte_array, &mut off),
-            s_creator_os: read_u32_from_offset(byte_array, &mut off),
-            s_rev_level: read_u32_from_offset(byte_array, &mut off),
-            s_def_resuid: read_u16_from_offset(byte_array, &mut off),
-            s_def_resgid: read_u16_from_offset(byte_array, &mut off),
-            s_first_ino: read_u32_from_offset(byte_array, &mut off),
-            s_inode_size: read_u16_from_offset(byte_array, &mut off),
-        }
+        Some(Self {
+            s_inodes_count: read_u32_from_offset(byte_array, &mut off)?,
+            s_blocks_count: read_u32_from_offset(byte_array, &mut off)?,
+            s_r_blocks_count: read_u32_from_offset(byte_array, &mut off)?,
+            s_free_blocks_count: read_u32_from_offset(byte_array, &mut off)?,
+            s_free_inodes_count: read_u32_from_offset(byte_array, &mut off)?,
+            s_first_data_block: read_u32_from_offset(byte_array, &mut off)?,
+            s_log_block_size: read_u32_from_offset(byte_array, &mut off)?,
+            s_log_frag_size: read_u32_from_offset(byte_array, &mut off)?,
+            s_blocks_per_group: read_u32_from_offset(byte_array, &mut off)?,
+            s_frags_per_group: read_u32_from_offset(byte_array, &mut off)?,
+            s_inodes_per_group: read_u32_from_offset(byte_array, &mut off)?,
+            s_mtime: read_u32_from_offset(byte_array, &mut off)?,
+            s_wtime: read_u32_from_offset(byte_array, &mut off)?,
+            s_mnt_count: read_u16_from_offset(byte_array, &mut off)?,
+            s_max_mnt_count: read_u16_from_offset(byte_array, &mut off)?,
+            s_magic: read_u16_from_offset(byte_array, &mut off)?,
+            s_state: read_u16_from_offset(byte_array, &mut off)?,
+            s_errors: read_u16_from_offset(byte_array, &mut off)?,
+            s_minor_rev_level: read_u16_from_offset(byte_array, &mut off)?,
+            s_lastcheck: read_u32_from_offset(byte_array, &mut off)?,
+            s_checkinterval: read_u32_from_offset(byte_array, &mut off)?,
+            s_creator_os: read_u32_from_offset(byte_array, &mut off)?,
+            s_rev_level: read_u32_from_offset(byte_array, &mut off)?,
+            s_def_resuid: read_u16_from_offset(byte_array, &mut off)?,
+            s_def_resgid: read_u16_from_offset(byte_array, &mut off)?,
+            s_first_ino: read_u32_from_offset(byte_array, &mut off)?,
+            s_inode_size: read_u16_from_offset(byte_array, &mut off)?,
+        })
     }
 }

@@ -126,17 +126,16 @@ fn map_framebuffer() -> isize {
                 None => return -1,
             };
             #[allow(dead_code, unused_mut, unused_variables)]
-            let mut map_page = |virt: u64, phys: u64| {};
+            let mut map_page = |virt: u64, phys: u64| -> bool { true };
             #[cfg(target_arch = "x86_64")]
-            let mut map_page = |virt: u64, phys: u64| unsafe {
-                let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys));
-                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
-                safe_lock(|| {
-                    let mut frame_allocator = FRAME_ALLOCATOR.lock();
+            let mut map_page = |virt: u64, phys: u64| -> bool {
+                unsafe {
+                    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys));
+                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+                    safe_lock(|| -> bool {
+                        let mut frame_allocator = FRAME_ALLOCATOR.lock();
 
-                    address_space
-                        .mapper
-                        .map_to(
+                        if let Ok(result) = address_space.mapper.map_to(
                             page,
                             frame,
                             PageTableFlags::PRESENT
@@ -144,24 +143,35 @@ fn map_framebuffer() -> isize {
                                 | PageTableFlags::USER_ACCESSIBLE
                                 | PageTableFlags::NO_EXECUTE,
                             &mut *frame_allocator,
-                        )
-                        .unwrap()
-                        .flush();
+                        ) {
+                            result.flush();
+                        } else {
+                            return false;
+                        }
 
-                    drop(frame_allocator);
-                });
+                        drop(frame_allocator);
+                        return true;
+                    })
+                }
             };
+
             #[cfg(target_arch = "aarch64")]
-            let map_page = |virt: u64, phys: u64| {
+            let map_page = |virt: u64, phys: u64| -> bool {
                 use crate::arch::aarch64::paging::user_data_flags;
 
                 address_space.mapper.map_page(virt, phys, user_data_flags());
+
+                true
             };
 
-            map_page(USER_FB_BASE, struct_phys);
+            if !map_page(USER_FB_BASE, struct_phys) {
+                return -1;
+            };
 
             for offset in (0..pixel_map_end - pixel_map_start).step_by(4096) {
-                map_page(USER_FB_BASE + 0x1000 + offset, pixel_map_start + offset);
+                if !map_page(USER_FB_BASE + 0x1000 + offset, pixel_map_start + offset) {
+                    return -1;
+                };
             }
 
             0
@@ -466,8 +476,11 @@ pub fn exec(arg0: isize) -> isize {
         return -1;
     }
 
-    run_elf(pid, &buf, true, false);
-    0
+    if run_elf(pid, &buf, true, false).is_err() {
+        -1
+    } else {
+        0
+    }
 }
 
 pub fn kill(pid: isize, exit_code: isize) -> isize {
@@ -631,20 +644,16 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
             let name = copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)?;
 
             #[allow(dead_code, unused_mut, unused_variables)]
-            let mut map_page = |virt: u64, phys: u64| {};
-
+            let mut map_page = |virt: u64, phys: u64| -> bool { true };
             #[cfg(target_arch = "x86_64")]
-            let mut map_page = |virt: u64, phys: u64| unsafe {
-                let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys));
+            let mut map_page = |virt: u64, phys: u64| -> bool {
+                unsafe {
+                    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys));
+                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+                    safe_lock(|| -> bool {
+                        let mut frame_allocator = FRAME_ALLOCATOR.lock();
 
-                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
-
-                safe_lock(|| {
-                    let mut frame_allocator = FRAME_ALLOCATOR.lock();
-
-                    address_space
-                        .mapper
-                        .map_to(
+                        if let Ok(result) = address_space.mapper.map_to(
                             page,
                             frame,
                             PageTableFlags::PRESENT
@@ -652,17 +661,25 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
                                 | PageTableFlags::USER_ACCESSIBLE
                                 | PageTableFlags::NO_EXECUTE,
                             &mut *frame_allocator,
-                        )
-                        .unwrap()
-                        .flush();
-                });
+                        ) {
+                            result.flush();
+                        } else {
+                            return false;
+                        }
+
+                        drop(frame_allocator);
+                        return true;
+                    })
+                }
             };
 
             #[cfg(target_arch = "aarch64")]
-            let map_page = |virt: u64, phys: u64| {
+            let map_page = |virt: u64, phys: u64| -> bool {
                 use crate::arch::aarch64::paging::user_data_flags;
 
                 address_space.mapper.map_page(virt, phys, user_data_flags());
+
+                true
             };
 
             let size = size as usize;
@@ -840,7 +857,13 @@ pub unsafe extern "C" fn syscall_dispatch(
         XUNIL_OPEN => open(arg0, arg1),
         XUNIL_CLOSE => close(arg0),
         XUNIL_LSEEK => vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) as isize,
-        XUNIL_EXIT => kill(current_pid().unwrap() as isize, arg0),
+        XUNIL_EXIT => {
+            if let Some(current_pid) = current_pid() {
+                kill(current_pid as isize, arg0)
+            } else {
+                -1
+            }
+        }
         XUNIL_SLEEP => sleep(arg0),
         XUNIL_EXECVE => exec(arg0),
         XUNIL_CLOCK_GETTIME => {

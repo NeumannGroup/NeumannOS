@@ -52,7 +52,7 @@ pub unsafe fn load_program(
     hdr: *const Elf64Ehdr,
     elf_bytes: &[u8],
     pie: bool,
-) -> (*const u8, u64) {
+) -> Option<(*const u8, u64)> {
     let phdr = unsafe { elf_pheader(hdr) };
     let phnum = unsafe { (*hdr).e_phnum };
     let mut program_headers: Vec<*const Elf64Phdr> = Vec::new();
@@ -84,18 +84,17 @@ pub unsafe fn load_program(
             }
         }
 
-        return (
+        return Some((
             unsafe { (*hdr).e_entry as *const u8 },
             align_up(highest_seg as u64, 4096),
-        );
+        ));
     } else {
         let base_address = 0x0000_0100_0000;
         let min_vaddr = align_down(
             program_headers
                 .iter()
                 .map(|&phdr| get_vaddr(phdr, 0) as u64)
-                .min()
-                .unwrap(),
+                .min()?,
             4096,
         );
 
@@ -117,7 +116,7 @@ pub unsafe fn load_program(
         }
 
         if pt_dynamic_header.is_null() {
-            return (null(), 0);
+            return None;
         }
 
         parse_dyn(
@@ -129,12 +128,13 @@ pub unsafe fn load_program(
                     .add((*pt_dynamic_header).p_offset as usize) as *const Elf64Dyn
             },
             load_bias,
-        );
+        )
+        .ok()?;
 
-        return (
+        return Some((
             unsafe { ((*hdr).e_entry + load_bias) as *const u8 },
             align_up(highest_seg as u64, 4096),
-        );
+        ));
     }
 }
 
@@ -164,7 +164,7 @@ fn apply_relocations(
     strtab_ptr: *const u8,
     strtab_size: u64,
     load_bias: u64,
-) {
+) -> Result<(), ()> {
     for i in 0..rela_table_size as usize / size_of::<Elf64Rela>() {
         let rela_ptr = unsafe { rela_ptr.add(i) };
         let ptr = unsafe { (load_bias + (*rela_ptr).r_offset) as *mut u64 };
@@ -181,8 +181,7 @@ fn apply_relocations(
                     symtab_ptr,
                     (*rela_ptr).r_info >> 32,
                     load_bias,
-                )
-                .unwrap() as i64
+                )? as i64
                     + (*rela_ptr).r_addend) as u64;
             },
             x if [
@@ -199,8 +198,7 @@ fn apply_relocations(
                     symtab_ptr,
                     (*rela_ptr).r_info >> 32,
                     load_bias,
-                )
-                .unwrap() as u64;
+                )? as u64;
             },
             x if x == R_X86_64_NONE || x == R_AARCH64_NONE => {
                 continue; // explicitly do nothing
@@ -211,6 +209,8 @@ fn apply_relocations(
         }
         unsafe { *ptr = value };
     }
+
+    return Ok(());
 }
 
 fn parse_dyn(
@@ -218,7 +218,7 @@ fn parse_dyn(
     phdr: *const Elf64Phdr,
     dyn_hdr_original: *const Elf64Dyn,
     load_bias: u64,
-) {
+) -> Result<(), ()> {
     let mut i: usize = 0;
     let file_size: u64 = unsafe { (*phdr).p_filesz };
 
@@ -263,7 +263,7 @@ fn parse_dyn(
     }
 
     if rela_ptr.is_null() || symtab_ptr.is_null() || strtab_ptr.is_null() {
-        return;
+        return Err(());
     }
 
     apply_relocations(
@@ -274,7 +274,9 @@ fn parse_dyn(
         strtab_ptr,
         strtab_size,
         load_bias,
-    );
+    )?;
+
+    return Ok(());
 }
 
 pub fn load_segment_to_memory(

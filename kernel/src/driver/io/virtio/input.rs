@@ -48,11 +48,9 @@ pub fn setup_input_queue(device: &mut VirtioMmio, device_type: &str) {
         }
     };
 
-    if queue.is_none() {
+    let Some(queue) = queue else {
         return;
-    }
-
-    let queue = queue.unwrap();
+    };
     let phys_base = queue.virtqueue.phys_addr();
     setup_queue(device, 0, &mut queue.virtqueue, phys_base);
 
@@ -122,11 +120,9 @@ pub fn input_interrupt(device_type: &str) {
         } * VIRTIO_MMIO_STRIDE,
     );
 
-    if queue.is_none() {
+    let Some(queue) = queue else {
         return;
-    }
-
-    let queue = queue.unwrap();
+    };
 
     let status = device.read(VirtioMmioReg::InterruptStatus);
     device.write(VirtioMmioReg::InterruptAck, status);

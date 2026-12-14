@@ -1,7 +1,4 @@
-use core::{
-    ptr::null,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::paging::create_and_map_multiple_pages;
@@ -80,10 +77,10 @@ pub fn validate_elf(elf_header: &Elf64Ehdr, elf_len: usize) -> bool {
     && (elf_header.e_phoff + (elf_header.e_phnum*elf_header.e_phentsize) as u64) <= elf_len as u64
 }
 
-pub fn load_file(mapper: &mut PageTable, elf_bytes: &[u8]) -> (*const u8, u64) {
+pub fn load_file(mapper: &mut PageTable, elf_bytes: &[u8]) -> Option<(*const u8, u64)> {
     // elf header size
     if elf_bytes.len() < 64 {
-        return (null(), 0);
+        return None;
     }
 
     let elf_header: Elf64Ehdr =
@@ -98,12 +95,17 @@ pub fn load_file(mapper: &mut PageTable, elf_bytes: &[u8]) -> (*const u8, u64) {
     return match elf_header.e_type {
         ET_EXEC => unsafe { load_program(mapper, elf_header_ptr, elf_bytes, false) },
         ET_DYN => unsafe { load_program(mapper, elf_header_ptr, elf_bytes, true) },
-        ET_REL => return (null(), 0),
-        _ => return (null(), 0),
+        ET_REL => return None,
+        _ => return None,
     };
 }
 
-pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: bool) {
+pub fn run_elf(
+    parent: u64,
+    file_bytes: &[u8],
+    should_swapgs: bool,
+    switch_to: bool,
+) -> Result<(), ()> {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("msr daifset, #2")
@@ -140,7 +142,11 @@ pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: b
 
         address_space.use_address_space();
 
-        let (entry_point, heap_base) = load_file(&mut address_space.mapper, file_bytes);
+        let Some((entry_point, heap_base)) = load_file(&mut address_space.mapper, file_bytes)
+        else {
+            println!("Loading ELF failed");
+            return Err(());
+        };
 
         println!("Entry point: {:?}", entry_point);
 
@@ -153,7 +159,7 @@ pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: b
                 next_kstack(unsafe { KERNEL_MAPPER.get_mut().as_mut().unwrap() }),
                 heap_base,
             )
-            .unwrap();
+            .ok_or(())?;
 
         #[cfg(target_arch = "aarch64")]
         create_and_map_multiple_pages(
@@ -227,6 +233,8 @@ pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: b
                 core::arch::asm!("msr daifset, #2")
             };
             SCHEDULER.switch_to(process_pid, should_swapgs);
+
+            return Ok(());
         } else {
             #[cfg(target_arch = "aarch64")]
             unsafe {
@@ -247,8 +255,10 @@ pub fn run_elf(parent: u64, file_bytes: &[u8], should_swapgs: bool, switch_to: b
                 Cr3::write(previous_pt.0, previous_pt.1);
                 interrupts::enable();
             };
+
+            return Ok(());
         }
     } else {
-        return;
+        return Err(());
     };
 }

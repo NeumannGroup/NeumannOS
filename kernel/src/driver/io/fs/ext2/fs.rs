@@ -43,11 +43,15 @@ impl Ext2FileSystem {
             size_of::<Ext2Superblock>() as u32,
         );
 
-        let superblock = match superblock_raw_opt {
+        let superblock_opt = match superblock_raw_opt {
             Some(mut superblock_raw) => {
                 Ext2Superblock::from_byte_array(superblock_raw.as_mut_slice())
             }
             _ => return Err(FSError::IOError),
+        };
+
+        let Some(superblock) = superblock_opt else {
+            return Err(FSError::IOError);
         };
 
         if superblock.s_magic != 0xEF53 {
@@ -93,7 +97,7 @@ impl Ext2FileSystem {
             size_of::<BlockGroupDescriptor>() as u32,
         )?;
 
-        Some(BlockGroupDescriptor::from_byte_array(raw.as_mut_slice()))
+        BlockGroupDescriptor::from_byte_array(raw.as_mut_slice())
     }
 
     pub fn write_block_group(&self, block_group_n: u64, data: &[u8]) -> bool {
@@ -145,7 +149,7 @@ impl Ext2FileSystem {
         let inode_bytes =
             &mut block_raw[offset as usize..offset as usize + self.inode_size as usize];
 
-        Some(Ext2Inode::from_byte_array(inode_bytes))
+        Ext2Inode::from_byte_array(inode_bytes)
     }
 
     fn write_inode(&self, inode_n: u64, new_inode: Ext2Inode) -> bool {
@@ -187,7 +191,7 @@ impl Ext2FileSystem {
         let block_data = self.get_block(block).ok_or(FSError::IOError)?;
 
         for chunk in block_data.chunks_exact(4) {
-            let child = u32::from_le_bytes(chunk.try_into().unwrap());
+            let child = u32::from_le_bytes(chunk.try_into().map_err(|_| FSError::IOError)?);
             if child == 0 {
                 continue;
             }
@@ -304,10 +308,14 @@ impl Ext2FileSystem {
                         while offset < block_data.len() {
                             let entry_start = offset;
 
-                            let inode = read_u32_from_offset(block_data.as_slice(), &mut offset);
-                            let rec_len = read_u16_from_offset(block_data.as_slice(), &mut offset);
-                            let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset);
-                            let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset);
+                            let inode = read_u32_from_offset(block_data.as_slice(), &mut offset)
+                                .ok_or(FSError::IOError)?;
+                            let rec_len = read_u16_from_offset(block_data.as_slice(), &mut offset)
+                                .ok_or(FSError::IOError)?;
+                            let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                                .ok_or(FSError::IOError)?;
+                            let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                                .ok_or(FSError::IOError)?;
 
                             if inode != 0 {
                                 let name_bytes = &block_data[offset..offset + name_len as usize];
@@ -593,10 +601,14 @@ impl FileSystem for Ext2FileSystem {
             while offset < block_data.len() {
                 let entry_start = offset;
 
-                let inode = read_u32_from_offset(block_data.as_slice(), &mut offset);
-                let rec_len = read_u16_from_offset(block_data.as_slice(), &mut offset);
-                let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset);
-                let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset);
+                let inode = read_u32_from_offset(block_data.as_slice(), &mut offset)
+                    .ok_or(FSError::IOError)?;
+                let rec_len = read_u16_from_offset(block_data.as_slice(), &mut offset)
+                    .ok_or(FSError::IOError)?;
+                let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                    .ok_or(FSError::IOError)?;
+                let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                    .ok_or(FSError::IOError)?;
 
                 if inode != 0 {
                     let name_bytes = &block_data[offset..offset + name_len as usize];

@@ -275,26 +275,42 @@ fn run_init() {
     const SEEK_END: i32 = 2;
 
     let fd = vfs_open("/boot/init", "r");
-    vfs_lseek(fd, 0, SEEK_END);
+
+    if fd == -1 {
+        panic!("vfs_open failed for /boot/init");
+    }
+
+    if vfs_lseek(fd, 0, SEEK_END) != 0 {
+        panic!("lseek failed for /boot/init");
+    };
+
     let init_elf_size = vfs_lseek(fd, 0, SEEK_CUR);
     if init_elf_size < 0 {
-        println!("ftell failed");
-        kernel_crash()
+        panic!("ftell failed for /boot/init");
     }
-    vfs_lseek(fd, 0, SEEK_SET);
 
-    let (file_content, read) = vfs_read(fd, init_elf_size as usize).unwrap();
+    if vfs_lseek(fd, 0, SEEK_SET) != 0 {
+        panic!("lseek failed for /boot/init");
+    }
+
+    let Some((file_content, read)) = vfs_read(fd, init_elf_size as usize) else {
+        panic!("Could not read /boot/init");
+    };
 
     if read != init_elf_size as usize {
-        kernel_crash()
+        panic!("Bytes read does match /boot/init full size");
     }
 
-    run_elf(
+    if run_elf(
         0,
         unsafe { &*file_content.cast_slice(init_elf_size as usize) },
         false,
         true,
-    );
+    )
+    .is_err()
+    {
+        panic!("Running /bin/init failed");
+    };
 }
 
 fn fit_font_size(chunks: &[&str], target_w: usize, target_h: usize) -> usize {
