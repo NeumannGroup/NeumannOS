@@ -51,7 +51,14 @@ pub fn read_raw_bytes_from_disk(
 
     match device.read_sectors(sector, count, buffer_vec.as_mut_slice()) {
         Err(error) => {
-            println!("read_sectors failed: {:?}", error);
+            crate::boot_log!(
+                "! {} LBA={} count={} offset={} {:?}",
+                device.device_type(),
+                sector,
+                count,
+                offset,
+                error
+            );
             None
         }
         _ => Some(buffer_vec[start..start + size as usize].to_vec()),

@@ -88,10 +88,21 @@ impl VFS {
     }
 
     fn open(&mut self, path: &str, mode: &str) -> i64 {
+        crate::boot_trace!(
+            "VFS open {} mounted /boot={} /={}",
+            path,
+            self.filesystems.contains_key("/boot"),
+            self.filesystems.contains_key("/")
+        );
         let (mount, fs) = match self.get_filesystem_with_mount(path) {
             Some(pair) => pair,
-            None => return -1,
+            None => {
+                crate::boot_trace!("! VFS no matching mount for {}", path);
+                return -1;
+            }
         };
+        let relative = strip_mount_prefix(path, &mount);
+        crate::boot_trace!("VFS mount={} path={}", mount, relative);
 
         let is_write = mode.contains("w") || mode.contains("a");
 
@@ -109,10 +120,14 @@ impl VFS {
         let fd = self.next_fd;
         self.next_fd += 1;
 
-        let data = match fs.read_file(strip_mount_prefix(path, &mount)) {
+        let data = match fs.read_file(relative) {
             Ok(data) => data,
-            Err(_) => return -1,
+            Err(err) => {
+                crate::boot_trace!("! VFS read_file({:?}) failed: {:?}", relative, err);
+                return -1;
+            }
         };
+        crate::boot_trace!("VFS loaded {} bytes fd={}", data.len(), fd);
 
         let file = FILE {
             path: path.to_string(),

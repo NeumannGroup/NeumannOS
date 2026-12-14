@@ -47,14 +47,25 @@ impl Ext2FileSystem {
             Some(mut superblock_raw) => {
                 Ext2Superblock::from_byte_array(superblock_raw.as_mut_slice())
             }
-            _ => return Err(FSError::IOError),
+            _ => {
+                crate::boot_log!(
+                    "! ext2 superblock read failed at offset {}",
+                    block_offset + 1024
+                );
+                return Err(FSError::IOError);
+            }
         };
 
         let Some(superblock) = superblock_opt else {
+            crate::boot_log!("! ext2 superblock decode failed");
             return Err(FSError::IOError);
         };
 
         if superblock.s_magic != 0xEF53 {
+            crate::boot_log!(
+                "skip ext2 magic={:#06x} expected=0xef53",
+                superblock.s_magic
+            );
             return Err(FSError::IOError);
         }
 
@@ -69,6 +80,12 @@ impl Ext2FileSystem {
             superblock.s_inode_size as u32
         };
 
+        crate::boot_log!(
+            "ext2 block_bytes={} inode_bytes={} groups={}",
+            block_size,
+            inode_size,
+            block_group_count
+        );
         Ok(Ext2FileSystem {
             superblock,
             block_size,
@@ -188,7 +205,14 @@ impl Ext2FileSystem {
             return Ok(());
         }
 
-        let block_data = self.get_block(block).ok_or(FSError::IOError)?;
+        let block_data = self.get_block(block).ok_or_else(|| {
+            crate::boot_trace!(
+                "! ext2 indirect block={} depth={} read failed",
+                block,
+                depth
+            );
+            FSError::IOError
+        })?;
 
         for chunk in block_data.chunks_exact(4) {
             let child = u32::from_le_bytes(chunk.try_into().map_err(|_| FSError::IOError)?);
@@ -272,9 +296,17 @@ impl Ext2FileSystem {
         let mut inode;
         let mut inode_n = 2;
         for path_n in 0..path_parts.len() {
+            crate::boot_trace!(
+                "ext2 lookup directory inode={} name={:?}",
+                inode_n,
+                path_parts[path_n]
+            );
             inode = match self.get_inode(inode_n) {
                 Some(inode) => inode,
-                None => return Err(FSError::IOError),
+                None => {
+                    crate::boot_trace!("! ext2 cannot read directory inode={}", inode_n);
+                    return Err(FSError::IOError);
+                }
             };
 
             match inode.inode_type().unwrap_or(Ext2InodeType::CharDevice) {
@@ -300,7 +332,10 @@ impl Ext2FileSystem {
 
                         let block_data = match self.get_block(block) {
                             Some(block_data) => block_data,
-                            None => return Err(FSError::IOError),
+                            None => {
+                                crate::boot_trace!("! ext2 directory block={} read failed", block);
+                                return Err(FSError::IOError);
+                            }
                         };
 
                         let mut offset = 0;
@@ -341,6 +376,11 @@ impl Ext2FileSystem {
                     }
 
                     if !dir_found {
+                        crate::boot_trace!(
+                            "! ext2 missing {:?} in inode={}",
+                            path_parts[path_n],
+                            inode_n
+                        );
                         return Err(FSError::NotFound);
                     }
                 }
@@ -351,7 +391,10 @@ impl Ext2FileSystem {
         return self
             .get_inode(inode_n)
             .map(|inode| (inode_n, inode))
-            .ok_or(FSError::IOError);
+            .ok_or_else(|| {
+                crate::boot_trace!("! ext2 cannot read target inode={}", inode_n);
+                FSError::IOError
+            });
     }
 
     fn write_direct_blocks(
@@ -444,7 +487,14 @@ impl FileSystem for Ext2FileSystem {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, FSError> {
         let (inode_n, inode) = self.traverse_filesystem_tree(path)?;
 
+        crate::boot_trace!(
+            "ext2 inode={} mode={:#o} size={} bytes",
+            inode_n,
+            inode.i_mode,
+            inode.i_size
+        );
         if inode.inode_type() != Some(Ext2InodeType::File) {
+            crate::boot_trace!("! ext2 target is not a regular file");
             return Err(FSError::PermissionDenied);
         }
 
@@ -470,12 +520,22 @@ impl FileSystem for Ext2FileSystem {
 
             let block_data = match self.get_block(block) {
                 Some(block_data) => block_data,
-                None => return Err(FSError::IOError),
+                None => {
+                    crate::boot_trace!("! ext2 file block={} failed at byte={}", block, data.len());
+                    return Err(FSError::IOError);
+                }
             };
 
             data.extend_from_slice(&block_data);
         }
 
+        if data.len() < file_size {
+            crate::boot_trace!(
+                "! ext2 short file read={} expected={}",
+                data.len(),
+                file_size
+            );
+        }
         data.truncate(file_size);
 
         Ok(data)

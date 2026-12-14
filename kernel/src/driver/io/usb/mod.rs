@@ -19,6 +19,14 @@ pub fn discover_xhci(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
     for device in pci_devices {
         if device.class == 0x0C && device.subclass == 0x03 {
             if device.prog_if == 0x30 {
+                crate::boot_log!(
+                    "xHCI {:02x}:{:02x}.{} PCI {:04x}:{:04x}",
+                    device.bus,
+                    device.slot,
+                    device.function,
+                    device.vendor_id,
+                    device.device_id
+                );
                 if let Some(bar0) = device.bars[0] {
                     #[cfg(target_arch = "x86_64")]
                     let mmio_virt_base = MMIO_VIRT_BASE;
@@ -67,6 +75,8 @@ pub fn discover_xhci(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
                     };
 
                     xhci_controllers.push(xhci_controller);
+                } else {
+                    crate::boot_log!("! xHCI missing BAR0");
                 }
             }
         }

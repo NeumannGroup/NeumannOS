@@ -23,7 +23,6 @@ use crate::{
         ipc::init_ipc,
     },
     mm::shm::init_shm,
-    println,
 };
 
 use alloc::{sync::Arc, vec::Vec};
@@ -141,7 +140,17 @@ pub fn init_x86_64<'a>(
     init_shm();
     init_vfs();
 
+    crate::bootlog::start();
     let pci_devices = discover_devices();
+    let hosts = pci_devices
+        .iter()
+        .filter(|d| (d.class, d.subclass, d.prog_if) == (0x0c, 3, 0x30))
+        .count();
+    crate::boot_log!(
+        "PCI devices={} xHCI candidates={}",
+        pci_devices.len(),
+        hosts
+    );
 
     let ahci_controllers = discover_ahci(pci_devices.clone(), &mut mapper);
     let mut block_devices = Vec::<Arc<dyn BlockDevice>>::new();
@@ -153,6 +162,7 @@ pub fn init_x86_64<'a>(
             .map(|d| Arc::new(d.clone()) as Arc<dyn BlockDevice>),
     );
 
+    let sata = block_devices.len();
     let nvme_drives = discover_nvme(pci_devices.clone(), &mut mapper);
     block_devices.extend(
         nvme_drives
@@ -160,13 +170,17 @@ pub fn init_x86_64<'a>(
             .map(|d| Arc::new(d) as Arc<dyn BlockDevice>),
     );
 
+    let nvme = block_devices.len() - sata;
     let xhci_controllers = discover_xhci(pci_devices.clone(), &mut mapper);
+    let mut candidates = 0;
     block_devices.extend(
         xhci_controllers
             .iter()
             .flat_map(|c| c.devices.iter())
             .filter(|d| matches!(d.device_type, XHCIDeviceType::MassStorage))
             .filter_map(|d| {
+                candidates += 1;
+                crate::boot_log!("USB slot={} READ CAPACITY(10)", d.slot_id);
                 let mut mass_storage_device = USBMassStorageDevice {
                     device: Mutex::new(d.clone()),
                     sector_size: 0,
@@ -175,6 +189,10 @@ pub fn init_x86_64<'a>(
                 };
 
                 if !mass_storage_device.initialize() {
+                    crate::boot_log!(
+                        "! USB slot={} READ CAPACITY failed, skipping disk",
+                        d.slot_id
+                    );
                     return None;
                 };
 
@@ -182,9 +200,27 @@ pub fn init_x86_64<'a>(
             }),
     );
 
+    let usb = block_devices.len() - sata - nvme;
+    crate::bootlog::summary(format_args!(
+        "xHCI ready={}/{}   USB disks={}/{}   SATA={}   NVMe={}   total={}",
+        xhci_controllers.len(),
+        hosts,
+        usb,
+        candidates,
+        sata,
+        nvme,
+        block_devices.len()
+    ));
+    if usb == 0 {
+        crate::boot_log!(
+            "! No usable USB disks ({} mass storage candidates)",
+            candidates
+        );
+    }
     for (block_device_num, block_device) in block_devices.iter().enumerate() {
-        println!(
-            "{} Device: sector_size={} capacity={}",
+        crate::boot_log!(
+            "disk{} {} sector_bytes={} sectors={}",
+            block_device_num,
             block_device.device_type(),
             block_device.sector_size(),
             block_device.capacity_sectors()

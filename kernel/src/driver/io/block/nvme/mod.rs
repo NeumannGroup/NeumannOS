@@ -4,7 +4,6 @@ use crate::{
         block::nvme::{device::NVMeDevice, helpers::*},
         pci::PCIDevice,
     },
-    println,
 };
 use alloc::vec::Vec;
 use spin::mutex::Mutex;
@@ -21,7 +20,12 @@ pub fn discover_nvme(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
     for device in pci_devices {
         // NVme devices
         if device.class == 0x01 && device.subclass == 0x08 {
-            println!("NVMe Drive found!");
+            crate::boot_log!(
+                "NVMe {:02x}:{:02x}.{} detected",
+                device.bus,
+                device.slot,
+                device.function
+            );
             if let Some(bar0) = device.bars[0] {
                 #[cfg(target_arch = "x86_64")]
                 let mmio_virt_base = MMIO_VIRT_BASE;
@@ -90,15 +94,19 @@ pub fn discover_nvme(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
                 };
 
                 if !nvme_device.initialize(mapper) {
+                    crate::boot_log!("! NVMe init failed");
                     continue;
                 };
 
                 // accurate capacity and sector size is required for RW ops
                 if !nvme_device.identify() {
+                    crate::boot_log!("! NVMe identify failed");
                     continue;
                 };
 
                 nvme_devices.push(nvme_device);
+            } else {
+                crate::boot_log!("! NVMe missing BAR0");
             }
         }
     }

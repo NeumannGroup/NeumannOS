@@ -61,6 +61,13 @@ pub fn initialize_blockdevice(block_device: Arc<dyn BlockDevice>, block_device_n
             partition_table.partitions.len()
         );
         for partition in partition_table.partitions {
+            crate::boot_log!(
+                "disk{} GPT name={:?} LBA={}..{}",
+                block_device_num,
+                partition.name,
+                partition.start,
+                partition.end
+            );
             println!(
                 "Partition: name={} start={}, end={} type_guid={} unique_guid={}",
                 partition.name,
@@ -74,6 +81,13 @@ pub fn initialize_blockdevice(block_device: Arc<dyn BlockDevice>, block_device_n
                 println!("Ext2 Filesystem found");
                 match filesystem.list_directory("/") {
                     Ok(contents) => {
+                        crate::boot_log!(
+                            "ext2 / entries={} init={}",
+                            contents.len(),
+                            contents
+                                .iter()
+                                .any(|e| &e.name[..e.name_len as usize] == b"init")
+                        );
                         println!("Contents of /: {:?}", {
                             contents
                                 .iter()
@@ -85,33 +99,50 @@ pub fn initialize_blockdevice(block_device: Arc<dyn BlockDevice>, block_device_n
                         })
                     }
                     Err(err) => {
-                        println!("Could not get contents of /: {:?}", err)
+                        crate::boot_log!("! ext2 list / failed: {:?}", err)
                     }
                 }
                 #[allow(static_mut_refs)]
                 unsafe {
                     let vfs = VFS_INSTANCE.as_mut().unwrap();
-                    vfs.mount(
-                        Arc::new(filesystem),
-                        if partition.name == "root" {
-                            "/".to_string()
-                        } else if partition.name == "boot" {
-                            "/boot".to_string()
+                    let mount = if partition.name == "root" {
+                        "/".to_string()
+                    } else if partition.name == "boot" {
+                        "/boot".to_string()
+                    } else {
+                        if vfs
+                            .filesystems
+                            .get(&format!("/mnt/{}", partition.name))
+                            .is_some()
+                        {
+                            format!("/mnt/{}p{}", block_device_num, partition_num)
                         } else {
-                            if vfs
-                                .filesystems
-                                .get(&format!("/mnt/{}", partition.name))
-                                .is_some()
-                            {
-                                format!("/mnt/{}p{}", block_device_num, partition_num)
-                            } else {
-                                format!("/mnt/{}", partition.name)
-                            }
-                        },
+                            format!("/mnt/{}", partition.name)
+                        }
+                    };
+                    if vfs.filesystems.contains_key(&mount) {
+                        crate::boot_log!(
+                            "! disk{} replaces previous mount {}",
+                            block_device_num,
+                            mount
+                        );
+                    }
+                    crate::boot_log!(
+                        "mount disk{} {:?} -> {}",
+                        block_device_num,
+                        partition.name,
+                        mount
                     );
+                    vfs.mount(Arc::new(filesystem), mount);
 
                     partition_num += 1;
                 }
+            } else if partition.name == "boot" || partition.name == "root" {
+                crate::boot_log!(
+                    "! disk{} {:?} failed ext2 probe, skipping mount",
+                    block_device_num,
+                    partition.name
+                );
             }
         }
     }

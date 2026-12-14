@@ -1,10 +1,11 @@
-use core::{hint::spin_loop, mem::transmute, sync::atomic::Ordering};
+use core::{hint::spin_loop, sync::atomic::Ordering};
 
 use alloc::{sync::Arc, vec::Vec};
 use spin::mutex::Mutex;
 
 use crate::{
     arch::arch::{HHDM_OFFSET, PageTable},
+    boot_log,
     driver::io::{
         pci::{PCIBar, PCIDevice, enable_memory_and_bus_master},
         usb::xhci::{
@@ -23,7 +24,6 @@ use crate::{
             },
         },
     },
-    println,
     util::wait_until,
 };
 
@@ -57,7 +57,7 @@ pub struct XHCIController {
 impl XHCIController {
     pub fn initialize(&mut self, mapper: &mut PageTable) -> bool {
         if self.bar0.is_io {
-            println!(
+            boot_log!(
                 "Failed to initialize XHCI Controller: BAR0 is I/O\nPCI Device: {:?}",
                 self.pci_device
             );
@@ -77,14 +77,16 @@ impl XHCIController {
         let minor = ((version >> 4) & 0xF) as u8;
 
         if (major, minor) < (1, 0) {
-            println!(
+            boot_log!(
                 "Failed to initialize XHCI Controller: Unsupported HC version: {}.{}\nPCI Device: {:?}",
-                major, minor, self.pci_device
+                major,
+                minor,
+                self.pci_device
             );
             return false;
         }
 
-        println!("XHCI Controller Version: {}.{}", major, minor);
+        boot_log!("XHCI Controller Version: {}.{}", major, minor);
 
         self.regs.set_dboff();
         self.regs.set_rtsoff();
@@ -93,7 +95,7 @@ impl XHCIController {
         self.regs.set_usbcmd(self.regs.usbcmd() & !1);
 
         if !wait_until(|| self.regs.usbsts() & 1 == 1, 10_000_000) {
-            println!(
+            boot_log!(
                 "Failed to initialize XHCI Controller: Controller did not halt in time\nPCI Device: {:?}",
                 self.pci_device
             );
@@ -104,16 +106,16 @@ impl XHCIController {
         self.regs.set_usbcmd(self.regs.usbcmd() | 0b10);
 
         if !wait_until(|| (self.regs.usbcmd() >> 1) & 1 == 0, 10_000_000) {
-            println!(
-                "Failed to initialize XHCI Controller: Controller did not reset in time\nPCI Device: {:?}",
+            boot_log!(
+                "Failed to initialize XHCI Controller: HCRST did not clear\nPCI Device: {:?}",
                 self.pci_device
             );
             return false;
         };
 
         if !wait_until(|| (self.regs.usbsts() >> 11) & 1 == 0, 10_000_000) {
-            println!(
-                "Failed to initialize XHCI Controller: Controller did not reset in time\nPCI Device: {:?}",
+            boot_log!(
+                "Failed to initialize XHCI Controller: CNR did not clear\nPCI Device: {:?}",
                 self.pci_device
             );
             return false;
@@ -122,9 +124,10 @@ impl XHCIController {
         let pagesize = self.regs.pagesize();
 
         if pagesize != 4096 {
-            println!(
+            boot_log!(
                 "Failed to initialize XHCI Controller: Only 4096 pagesize is supported, got: {}\nPCI Device: {:?}",
-                pagesize, self.pci_device
+                pagesize,
+                self.pci_device
             );
             return false;
         }
@@ -141,7 +144,7 @@ impl XHCIController {
             if let Some(frame) = alloc_dma_frame() {
                 frames[n] = frame;
             } else {
-                println!(
+                boot_log!(
                     "Failed to initialize XHCI Controller: Could not allocate DMA frame\nPCI Device: {:?}",
                     self.pci_device
                 );
@@ -169,7 +172,10 @@ impl XHCIController {
         self.dcbaa_phys = dcbaa_phys;
         self.dcbaa_virt = dcbaa_virt as u64;
 
-        self.setup_scratchpad_buf();
+        if !self.setup_scratchpad_buf() {
+            boot_log!("! xHCI scratchpad allocation failed");
+            return false;
+        }
         self.regs.set_dcbaap(dcbaa_phys);
         self.regs.set_crcr(command_ring_phys | 1);
         self.regs.set_config(self.max_slots as u32);
@@ -180,16 +186,17 @@ impl XHCIController {
         self.regs.set_usbcmd(self.regs.usbcmd() | 1);
 
         if !wait_until(|| self.regs.usbsts() & 1 == 0, 100_000) {
-            println!(
+            boot_log!(
                 "Failed to initialize XHCI Controller: Controller did not start in time\nPCI Device: {:?}",
                 self.pci_device
             );
             return false;
         };
 
-        println!(
+        boot_log!(
             "XHCI controller found and reset at bus {} slot {}",
-            self.pci_device.bus, self.pci_device.slot,
+            self.pci_device.bus,
+            self.pci_device.slot,
         );
 
         self.initialize_ports();
@@ -198,7 +205,7 @@ impl XHCIController {
     }
 
     pub fn initialize_ports(&mut self) {
-        println!("Initializing {} ports", self.max_ports);
+        crate::println!("Initializing {} ports", self.max_ports);
 
         for i in 0..self.max_ports {
             let port = self.regs.port(i);
@@ -216,7 +223,7 @@ impl XHCIController {
             if port.portsc() & 1 == 0 {
                 continue;
             } else {
-                println!("Port {}: Device is connected", i);
+                boot_log!("Port {}: Device is connected", i);
             }
 
             port.set_portsc(port.neutral_portsc() | (1 << 21));
@@ -224,14 +231,14 @@ impl XHCIController {
             port.set_portsc(port.neutral_portsc() | (1 << 4)); // reset
 
             if !wait_until(|| port.portsc() & (1 << 21) != 0, 1_000_000) {
-                println!("Port {}: Reset change did not trigger in time", i);
+                boot_log!("Port {}: Reset change did not trigger in time", i);
                 continue;
             }
 
             port.set_portsc(port.neutral_portsc() | (1 << 21));
 
             if !wait_until(|| (port.portsc() >> 1) & 1 == 1, 1_000_000) {
-                println!("Port {}: Port enable did not trigger in time", i);
+                boot_log!("Port {}: Port enable did not trigger in time", i);
                 continue;
             }
 
@@ -301,6 +308,10 @@ impl XHCIController {
 
         if data_dir.is_some() {
             let Some((buf_phys, buf_virt)) = alloc_dma_frame() else {
+                boot_log!(
+                    "! USB slot={} control transfer DMA allocation failed",
+                    slot_id
+                );
                 return None;
             };
 
@@ -352,15 +363,17 @@ impl XHCIController {
                         completion_code,
                         parameter,
                         slot_id,
-                    } => match unsafe { transmute::<u8, CompletionCode>(completion_code) } {
-                        CompletionCode::Success => {
+                    } => match completion_code {
+                        code if code == CompletionCode::Success as u8 => {
                             func(slot_id);
                             return true;
                         }
                         _ => {
-                            println!(
+                            boot_log!(
                                 "Port {} error: {} got completion code: {}",
-                                index, error_msg, completion_code
+                                index,
+                                error_msg,
+                                completion_code
                             );
                             return false;
                         }
@@ -372,13 +385,14 @@ impl XHCIController {
             i += 1;
         }
 
+        boot_log!("! xHCI port {} command timeout: {}", index, error_msg);
         return false;
     }
 
     pub fn initialize_port(&mut self, index: u8, port: XHCIPortRegs) {
         // wait for connection
         if !wait_until(|| port.portsc() & 1 == 1, 1_000_000) {
-            println!("Port {}: Port did not connect in time", index);
+            boot_log!("Port {}: Port did not connect in time", index);
             return;
         }
 
@@ -391,7 +405,7 @@ impl XHCIController {
             |slot| enabled_slot_id = slot,
         ) || enabled_slot_id == 0
         {
-            println!(
+            boot_log!(
                 "Port {} error: Enabling a slot did not get a completion response in time",
                 index
             );
@@ -399,17 +413,17 @@ impl XHCIController {
         }
 
         let Some((input_ctx_phys, input_ctx_virt)) = alloc_dma_frame() else {
-            println!("Port {} error: Could not allocate DMA frame", index);
+            boot_log!("Port {} error: Could not allocate DMA frame", index);
             return;
         };
 
         let Some((output_ctx_phys, output_ctx_virt)) = alloc_dma_frame() else {
-            println!("Port {} error: Could not allocate DMA frame", index);
+            boot_log!("Port {} error: Could not allocate DMA frame", index);
             return;
         };
 
         let Some((transfer_ring_phys, transfer_ring_virt)) = alloc_dma_frame() else {
-            println!("Port {} error: Could not allocate DMA frame", index);
+            boot_log!("Port {} error: Could not allocate DMA frame", index);
             return;
         };
 
@@ -451,20 +465,17 @@ impl XHCIController {
             "Requesting device address",
             |_| device_addr = unsafe { (*(output_ctx_virt as *const SlotCtx)).dev_state as u8 },
         ) {
-            println!(
-                "Port {} error: Requesting device address did not respond in time",
-                index
-            );
+            boot_log!("Port {} error: Address Device failed", index);
             return;
         };
 
-        println!("Device Addr: {}", device_addr);
+        crate::println!("Device Addr: {}", device_addr);
 
         let base = output_ctx_virt as *const u8;
         unsafe {
             let ep0 = (base.add(self.stride as usize)) as *const EpCtx;
             if (*ep0).ep_info & EP_STATE_MASK != EP_STATE_RUNNING {
-                println!("Port {} error: EP0 is not running", index);
+                boot_log!("Port {} error: EP0 is not running", index);
                 return;
             }
         }
@@ -488,7 +499,7 @@ impl XHCIController {
                 (resp[7], resp[17], vid, pid)
             }
             _ => {
-                println!(
+                boot_log!(
                     "Port {} error: GET_DESCRIPTOR Device control transfer failed",
                     index
                 );
@@ -512,7 +523,7 @@ impl XHCIController {
                 (resp[2] as u32 | ((resp[3] as u32) << 8), resp[5])
             }
             _ => {
-                println!(
+                boot_log!(
                     "Port {} error: GET_DESCRIPTOR Config control transfer failed",
                     index
                 );
@@ -537,7 +548,7 @@ impl XHCIController {
                 )
             },
             _ => {
-                println!(
+                boot_log!(
                     "Port {} error: GET_DESCRIPTOR Config control transfer failed",
                     index
                 );
@@ -573,7 +584,7 @@ impl XHCIController {
                 4 => {
                     // interface descriptor
                     if device_config[(n + 3) as usize] != 0 {
-                        println!(
+                        boot_log!(
                             "Port {} error: Interface descriptor alternate setting is not 0",
                             index
                         );
@@ -588,7 +599,7 @@ impl XHCIController {
 
                 5 => {
                     if num_endpoints <= 0 {
-                        println!(
+                        boot_log!(
                             "Port {} Warning: Found more endpoints than device advertises; stopping enumeration",
                             index
                         );
@@ -632,7 +643,7 @@ impl XHCIController {
                             _ => {}
                         };
                     } else {
-                        println!("Port {} Warning: Found non-bulk endpoint; ignoring", index);
+                        boot_log!("Port {} Warning: Found non-bulk endpoint; ignoring", index);
                     }
 
                     num_endpoints -= 1;
@@ -643,16 +654,30 @@ impl XHCIController {
             n += length as u32;
         }
 
-        if bulk_in == 0 || bulk_out == 0 || bulk_in_packet_size == 0 || bulk_out_packet_size == 0 {
-            println!(
-                "Port {} Warning: Found invalid descriptor values; stopping enumeration",
+        boot_log!(
+            "USB port={} {:04x}:{:04x} interface={:02x}/{:02x}/{:02x} in={} out={}",
+            index,
+            vendor_id,
+            product_id,
+            class,
+            subclass,
+            protocol,
+            bulk_in,
+            bulk_out
+        );
+        if class == 0x09 {
+            boot_log!(
+                "! USB hub on port {}: downstream devices are not enumerated",
                 index
             );
+        }
+        if bulk_in == 0 || bulk_out == 0 || bulk_in_packet_size == 0 || bulk_out_packet_size == 0 {
+            boot_log!("Port {}: no usable bulk IN/OUT pair", index);
             return;
         }
 
         if class != 0x08 || subclass != 0x06 || protocol != 0x50 {
-            println!(
+            boot_log!(
                 "Port {} Warning: Found unsupported device; stopping enumeration",
                 index
             );
@@ -672,7 +697,7 @@ impl XHCIController {
             )
             .is_none()
         {
-            println!(
+            boot_log!(
                 "Port {} error: SET_CONFIGURATION control transfer failed",
                 index
             );
@@ -680,12 +705,12 @@ impl XHCIController {
         };
 
         let Some((bulk_in_ring_phys, bulk_in_ring_virt)) = alloc_dma_frame() else {
-            println!("Port {} error: Could not allocate DMA frame", index);
+            boot_log!("Port {} error: Could not allocate DMA frame", index);
             return;
         };
 
         let Some((bulk_out_ring_phys, bulk_out_ring_virt)) = alloc_dma_frame() else {
-            println!("Port {} error: Could not allocate DMA frame", index);
+            boot_log!("Port {} error: Could not allocate DMA frame", index);
             return;
         };
 
@@ -735,10 +760,7 @@ impl XHCIController {
             "Configuring endpoint",
             |_| {},
         ) {
-            println!(
-                "Port {} error: Configuring endpoint did not respond in time",
-                index
-            );
+            boot_log!("Port {} error: Configure Endpoint failed", index);
             return;
         };
 
@@ -751,7 +773,7 @@ impl XHCIController {
             if (*ep_in).ep_info & EP_STATE_MASK != EP_STATE_RUNNING
                 || (*ep_out).ep_info & EP_STATE_MASK != EP_STATE_RUNNING
             {
-                println!("Port {} error: EP IN or EP OUT is not running", index);
+                boot_log!("Port {} error: EP IN or EP OUT is not running", index);
                 return;
             }
         }
@@ -771,8 +793,8 @@ impl XHCIController {
 
         self.devices.push(device);
 
-        println!(
-            "Succesfully initialized XHCI port {} (Speed: {}): Got VendorID={:04x} ProductID={:04x} Slot={} dev_addr={}",
+        boot_log!(
+            "USB port {} {} {:04x}:{:04x} slot={} addr={} ready",
             index,
             match device_speed {
                 1 => "Full Speed (12 Mbps)",

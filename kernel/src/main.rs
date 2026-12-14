@@ -49,6 +49,7 @@ use crate::arch::arch::KERNEL_MAPPER;
 use crate::driver::io::ps2::init_keyboard;
 
 pub mod arch;
+mod bootlog;
 pub mod config;
 pub mod driver;
 pub mod mm;
@@ -299,6 +300,11 @@ fn run_init() {
         panic!("Bytes read does match /boot/init full size");
     }
 
+    boot_log!(
+        "VFS read {} bytes from /boot/init, entering ELF loader",
+        read
+    );
+    bootlog::finish();
     if run_elf(
         0,
         unsafe { &*file_content.cast_slice(init_elf_size as usize) },
@@ -336,6 +342,10 @@ fn rust_panic(info: &core::panic::PanicInfo) -> ! {
         .unwrap_or("Could not get panic message");
 
     let function_ran = with_framebuffer(|fb| {
+        if bootlog::render(fb, info) {
+            println!("{}", info);
+            return;
+        }
         fb.clear(rgb(180, 0, 0));
 
         fn write_chunks(text_list: &[&str], font_size: usize, fb: &mut Framebuffer) {

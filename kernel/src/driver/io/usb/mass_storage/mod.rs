@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use spin::mutex::Mutex;
 
 use crate::{
+    boot_log,
     driver::io::{
         block::{BlockDevice, BlockError},
         usb::{
@@ -13,7 +14,6 @@ use crate::{
             },
         },
     },
-    println,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -37,7 +37,7 @@ impl USBMassStorageDevice {
         cdb[0] = 0x25;
 
         let Some((output_phys, output_virt)) = alloc_dma_frame() else {
-            println!("USB Mass Storage Error: Could not allocate DMA frame");
+            boot_log!("USB Mass Storage Error: Could not allocate DMA frame");
             return false;
         };
 
@@ -65,6 +65,11 @@ impl USBMassStorageDevice {
 
         dealloc_dma_frame(output_phys);
 
+        boot_log!(
+            "USB READ CAPACITY last_lba={} sector_bytes={}",
+            last_lba,
+            block_len
+        );
         if self.capacity_sectors == 0 || self.sector_size == 0 {
             return false;
         }
@@ -90,7 +95,7 @@ impl USBMassStorageDevice {
             if let Some(frame) = alloc_dma_frame() {
                 frames[n] = frame;
             } else {
-                println!("USB Mass Storage Error: Could not allocate DMA frame");
+                boot_log!("USB Mass Storage Error: Could not allocate DMA frame");
                 return None;
             }
         }
@@ -114,6 +119,12 @@ impl USBMassStorageDevice {
         {
             let mut ev = event_ring.lock();
             if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+                boot_log!(
+                    "! BOT CBW failed slot={} CDB={:#04x} tag={}",
+                    device.slot_id,
+                    cbw.cdb[0],
+                    { cbw.tag }
+                );
                 dealloc_dma_frame(cbw_phys);
                 return None;
             };
@@ -140,6 +151,12 @@ impl USBMassStorageDevice {
         {
             let mut ev = event_ring.lock();
             if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+                boot_log!(
+                    "! BOT data failed slot={} CDB={:#04x} tag={}",
+                    device.slot_id,
+                    cbw.cdb[0],
+                    { cbw.tag }
+                );
                 return None;
             };
         }
@@ -152,6 +169,12 @@ impl USBMassStorageDevice {
         {
             let mut ev = event_ring.lock();
             if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+                boot_log!(
+                    "! BOT CSW failed slot={} CDB={:#04x} tag={}",
+                    device.slot_id,
+                    cbw.cdb[0],
+                    { cbw.tag }
+                );
                 return None;
             };
         }
@@ -159,7 +182,15 @@ impl USBMassStorageDevice {
         let csw = unsafe { *(status_virt as *const CommandStatusWrapper) };
 
         if csw.signature != 0x5342_5355 || csw.tag != cbw.tag || csw.status != 0 {
-            println!("failed CSW: {:?}", csw);
+            boot_log!(
+                "! BOT CSW status={} residue={} sig={:08x} tag={} expected={} CDB={:#04x}",
+                csw.status,
+                { csw.residue },
+                { csw.signature },
+                { csw.tag },
+                { cbw.tag },
+                cbw.cdb[0]
+            );
             return None;
         }
 
@@ -238,6 +269,11 @@ impl BlockDevice for USBMassStorageDevice {
                     dealloc_dma_frame(*phys);
                 }
 
+                boot_log!(
+                    "! USB READ(10) lba={} sectors={}",
+                    sector + start,
+                    n_sectors
+                );
                 result = Err(BlockError::ReadError);
                 break;
             };

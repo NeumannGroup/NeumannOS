@@ -43,6 +43,12 @@ pub fn discover_ahci(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
                     };
 
                     if !ahci_controller.initialize(mapper) {
+                        crate::boot_log!(
+                            "! AHCI {:02x}:{:02x}.{} init failed",
+                            device.bus,
+                            device.slot,
+                            device.function
+                        );
                         continue;
                     };
 
@@ -60,6 +66,13 @@ pub fn discover_ahci(pci_devices: Vec<PCIDevice>, mapper: &mut PageTable) -> Vec
                         interrupt_status,
                         ports_implemented,
                         version
+                    );
+                } else {
+                    crate::boot_log!(
+                        "! AHCI {:02x}:{:02x}.{} missing BAR5",
+                        device.bus,
+                        device.slot,
+                        device.function
                     );
                 }
             }

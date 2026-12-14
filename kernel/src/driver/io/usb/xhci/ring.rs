@@ -1,12 +1,10 @@
-use core::mem::transmute;
-
 use crate::{
+    boot_log,
     driver::io::usb::xhci::{
         event::{CompletionCode, XHCIEvent, parse_event},
         regs::XHCIRegs,
         trb::{TRB, TRB_CYCLE, link_trb},
     },
-    println,
 };
 
 #[derive(Clone, Copy)]
@@ -144,15 +142,18 @@ pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, 
                     residue,
                     slot_id,
                     ep_index,
-                } => match unsafe { transmute::<u8, CompletionCode>(completion_code) } {
-                    CompletionCode::Success => {
+                } => match completion_code {
+                    code if code == CompletionCode::Success as u8 => {
                         func(slot_id);
                         return true;
                     }
                     _ => {
-                        println!(
-                            "Command transfer error, completion code: {}",
-                            completion_code
+                        boot_log!(
+                            "! USB transfer cc={} slot={} ep_index={} residue={}",
+                            completion_code,
+                            slot_id,
+                            ep_index,
+                            residue
                         );
                         return false;
                     }
@@ -164,5 +165,6 @@ pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, 
         i += 1;
     }
 
+    boot_log!("! xHCI transfer event timeout");
     return false;
 }
