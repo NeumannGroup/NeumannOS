@@ -103,12 +103,12 @@ pub fn enable_slot_command_trb() -> TRB {
         dw0: 0,
         dw1: 0,
         dw2: 0,
-        dw3: TRB_TYPE_ENABLE_SLOT | TRB_IOC,
+        dw3: TRB_TYPE_ENABLE_SLOT,
     }
 }
 
 pub fn address_device_command_trb(input_ctx: u64, bsr: bool, slot: u8) -> TRB {
-    let mut dw3 = TRB_TYPE_ADDRESS_DEVICE | TRB_IOC | ((slot as u32) << 24);
+    let mut dw3 = TRB_TYPE_ADDRESS_DEVICE | ((slot as u32) << 24);
 
     if bsr {
         dw3 |= 1 << 9
