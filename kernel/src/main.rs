@@ -6,8 +6,10 @@
 
 extern crate alloc;
 
-use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use limine::{
     BaseRevision, RequestsEndMarker, RequestsStartMarker,
@@ -16,28 +18,35 @@ use limine::{
     },
 };
 
-#[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::paging::AArchPageTable;
-#[cfg(target_arch = "x86_64")]
-use crate::arch::arch::KERNEL_MAPPER;
-
-use crate::driver::io::{
-    fs::vfs::{vfs_lseek, vfs_open, vfs_read},
-    input::init_input,
+use crate::{
+    arch::arch::{HHDM_OFFSET, infinite_idle, init, kernel_crash, serial_print},
+    driver::{
+        elf::loader::run_elf,
+        graphics::{
+            font_render::render_text,
+            framebuffer::{Framebuffer, init_framebuffer, with_framebuffer},
+            rgb,
+        },
+        io::{
+            fs::vfs::{vfs_lseek, vfs_open, vfs_read},
+            input::init_input,
+        },
+        timer::TIMER,
+    },
+    util::U64Buf,
 };
 
 #[cfg(target_arch = "aarch64")]
 use aarch64_cpu::registers::{DAIF, Write as Aarch64Write};
 
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::paging::AArchPageTable;
+
+#[cfg(target_arch = "x86_64")]
+use crate::arch::arch::KERNEL_MAPPER;
+
 #[cfg(target_arch = "x86_64")]
 use crate::driver::io::ps2::init_keyboard;
-
-use crate::arch::arch::{HHDM_OFFSET, infinite_idle, init, kernel_crash, serial_print};
-use crate::driver::{
-    elf::loader::run_elf,
-    framebuffer::{init_framebuffer, with_framebuffer},
-    timer::TIMER,
-};
 
 pub mod arch;
 pub mod config;
@@ -224,8 +233,6 @@ pub unsafe fn kernel_main_x86_64() -> ! {
         }
     };
 
-    let mut mapper = init(hhdm_response, memory_map_response);
-
     if let Some(framebuffer_response) = FRAMEBUFFER_REQUEST.response() {
         if let Some(framebuffers) = framebuffer_response.framebuffers_rev1() {
             if framebuffers.len() == 0 {
@@ -234,9 +241,12 @@ pub unsafe fn kernel_main_x86_64() -> ! {
             }
 
             init_framebuffer(&framebuffers[0]);
-            with_framebuffer(|fb| fb.setup_x86_64(&mut mapper));
         }
     }
+
+    let mut mapper = init(hhdm_response, memory_map_response);
+
+    with_framebuffer(|fb| fb.setup_x86_64(&mut mapper));
 
     init_keyboard();
     init_input();
@@ -287,62 +297,130 @@ fn run_init() {
     );
 }
 
-struct BufWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> BufWriter<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
+fn fit_font_size(chunks: &[&str], target_w: usize, target_h: usize) -> usize {
+    let mut longest = 0;
+    let mut cur = 0;
+    let mut rows = 1;
+    for chunk in chunks {
+        if *chunk == "\n" {
+            rows += 1;
+            longest = longest.max(cur);
+            cur = 0;
+        } else {
+            cur += chunk.chars().count();
+        }
     }
-}
-
-impl core::fmt::Write for BufWriter<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let remaining = &mut self.buf[self.pos..];
-        let len = bytes.len().min(remaining.len());
-        remaining[..len].copy_from_slice(&bytes[..len]);
-        self.pos += len;
-        Ok(())
-    }
+    let cols = longest.max(cur).max(1);
+    (target_w / (8 * cols)).min(target_h / (12 * rows)).max(1)
 }
 
 #[panic_handler]
-fn rust_panic(_info: &core::panic::PanicInfo) -> ! {
-    serial_print("\nKERNEL PANIC:\n");
-    serial_print(
-        _info
-            .message()
-            .as_str()
-            .unwrap_or("Could not get message str"),
-    );
-    let mut buf = [0u8; 512];
-    let msg = {
-        let mut w = BufWriter::new(&mut buf);
-        let _ = core::fmt::write(&mut w, core::format_args!("{}", _info));
-        let len = w.pos;
-        core::str::from_utf8(&buf[..len]).unwrap_or("(utf8 error)")
-    };
-    serial_print(msg);
-    serial_print("\n");
-    // with_framebuffer(|mut fb| {
-    //     fb.clear(rgb(180, 0, 0));
+fn rust_panic(info: &core::panic::PanicInfo) -> ! {
+    let msg = info
+        .message()
+        .as_str()
+        .unwrap_or("Could not get panic message");
 
-    //     with_serial_console(|console| {
-    //         console.clear();
+    let function_ran = with_framebuffer(|fb| {
+        fb.clear(rgb(180, 0, 0));
 
-    //         let mut writer = ConsoleWriter {
-    //             fb: &mut fb,
-    //             console,
-    //             should_center: true,
-    //         };
+        fn write_chunks(text_list: &[&str], font_size: usize, fb: &mut Framebuffer) {
+            let char_w = font_size * 8;
+            let spacing = font_size * 3 * 4;
+            let mut y = fb.height / 2 - text_list.iter().filter(|t| **t == "\n").count() * char_w;
+            let mut prev_x = 0;
+            let mut first_of_line = true;
 
-    //         let _ = writer.write_str("KERNEL PANIC\n\n");
-    //         let _ = writer.write_fmt(core::format_args!("{}", _info));
-    //     });
-    // });
+            for (i, text) in text_list.iter().enumerate() {
+                if *text == "\n" {
+                    serial_print("\n");
+                    y += spacing;
+                    first_of_line = true;
+                } else {
+                    if first_of_line {
+                        first_of_line = false;
+                        let line_w: usize = text_list[i..]
+                            .iter()
+                            .take_while(|t| **t != "\n")
+                            .map(|t| t.len())
+                            .sum::<usize>()
+                            * char_w;
+                        prev_x = (fb.width - line_w) / 2;
+                    }
+                    serial_print(text);
+                    prev_x = render_text(fb, prev_x, y, text, font_size, rgb(0, 0, 0), 0).0;
+                }
+            }
+        }
+
+        if let Some(location) = info.location() {
+            let line = U64Buf::new(location.line() as u64);
+            let column = U64Buf::new(location.column() as u64);
+            let text_list = [
+                "KERNEL PANIC",
+                "\n",
+                "panicked at ",
+                location.file(),
+                ":",
+                line.as_str(),
+                ":",
+                column.as_str(),
+                "\n",
+                msg,
+            ];
+
+            let font_size = fit_font_size(&text_list, fb.width / 2, fb.height);
+            write_chunks(&text_list, font_size, fb);
+        } else {
+            let text_list = [
+                "KERNEL PANIC",
+                "\n",
+                "panicked at unknown location",
+                "\n",
+                msg,
+            ];
+
+            let font_size = fit_font_size(&text_list, fb.width / 2, fb.height);
+            write_chunks(&text_list, font_size, fb);
+        };
+
+        fb.present();
+    });
+
+    // try just serial as a fallback if framebuffer couldn't initialize
+    if function_ran.is_none() {
+        if let Some(location) = info.location() {
+            let line = U64Buf::new(location.line() as u64);
+            let column = U64Buf::new(location.column() as u64);
+            let text_list = [
+                "KERNEL PANIC",
+                "\n",
+                "panicked at ",
+                location.file(),
+                ":",
+                line.as_str(),
+                ":",
+                column.as_str(),
+                "\n",
+                msg,
+            ];
+
+            for text in text_list {
+                serial_print(text);
+            }
+        } else {
+            let text_list = [
+                "KERNEL PANIC",
+                "\n",
+                "panicked at unknown location",
+                "\n",
+                msg,
+            ];
+            for text in text_list {
+                serial_print(text);
+            }
+        };
+    }
 
     infinite_idle();
 }

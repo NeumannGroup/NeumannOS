@@ -41,14 +41,14 @@ impl Framebuffer {
             height,
             pitch,
             user_fb: UserFrameBuffer {
-                buf_virt: 0 as *mut u32,
+                buf_virt: limine_fb.address().cast::<u32>(),
                 width,
                 height,
                 pitch,
             },
             meta: FramebufferMeta {
                 buf_phys: 0,
-                buf_len: 0,
+                buf_len: pitch * height,
                 struct_phys: 0,
             },
         }
@@ -163,7 +163,24 @@ impl Framebuffer {
         self.meta.struct_phys = struct_phys;
     }
 
+    #[inline(always)]
+    pub fn fill_span(&mut self, x: usize, y: usize, len: usize, color: u32) {
+        if y >= self.height || x >= self.width || len == 0 {
+            return;
+        }
+        let len = core::cmp::min(len, self.width - x);
+        let start = y * self.pitch + x;
+        unsafe {
+            let slice = core::slice::from_raw_parts_mut(self.user_fb.buf_virt.add(start), len);
+            slice.fill(color);
+        }
+    }
+
     pub fn present(&mut self) {
+        if self.addr == self.user_fb.buf_virt {
+            return;
+        }
+
         unsafe {
             core::ptr::copy_nonoverlapping(self.user_fb.buf_virt, self.addr, self.meta.buf_len);
         }
@@ -186,11 +203,13 @@ pub fn init_framebuffer(raw: &LimineFramebuffer) {
     *FRAMEBUFFER.lock() = Some(Framebuffer::new(raw));
 }
 
-pub fn with_framebuffer<F: FnOnce(&mut Framebuffer)>(f: F) {
-    safe_lock(|| {
+pub fn with_framebuffer<R, F: FnOnce(&mut Framebuffer) -> R>(f: F) -> Option<R> {
+    safe_lock(|| -> Option<R> {
         let mut guard = FRAMEBUFFER.lock();
         if let Some(fb) = guard.as_mut() {
-            f(fb);
+            return Some(f(fb));
+        } else {
+            return None;
         }
-    });
+    })
 }

@@ -20,7 +20,7 @@ use crate::{
     config::TIMER_FREQUENCY_HZ,
     driver::{
         elf::loader::run_elf,
-        framebuffer::{FRAMEBUFFER, USER_FB_BASE, with_framebuffer},
+        graphics::framebuffer::{FRAMEBUFFER, USER_FB_BASE, with_framebuffer},
         io::fs::vfs::{vfs_close, vfs_lseek, vfs_open, vfs_read},
         ipc::{Permissions, create_port, manage_port, read_port, write_port},
         timer::TIMER,
@@ -241,7 +241,6 @@ fn list_directory(str_ptr: isize, ptr: isize) -> isize {
         {
             return directory_list.len() as isize;
         } else {
-            println!("test3");
             return -1;
         };
     }) {
