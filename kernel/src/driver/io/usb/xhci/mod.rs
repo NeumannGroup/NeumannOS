@@ -4,7 +4,10 @@ use alloc::{sync::Arc, vec::Vec};
 use spin::mutex::Mutex;
 
 use crate::{
-    arch::arch::{HHDM_OFFSET, PageTable},
+    arch::{
+        arch::{HHDM_OFFSET, PageTable},
+        x86_64::paging::dealloc_dma_frame,
+    },
     boot_log,
     driver::io::{
         pci::{PCIBar, PCIDevice, enable_memory_and_bus_master},
@@ -242,6 +245,20 @@ impl XHCIController {
                 continue;
             }
 
+            let mf = || self.regs.read32(self.regs.rtsoff as u64) & 0x3FFF;
+            let start = mf();
+
+            // MF increments per 125 microsecond
+            if !wait_until(|| mf().wrapping_sub(start) >= (50000 / 125), 10_000_00) {
+                boot_log!("Port {}: MF stalled", i);
+                return;
+            }
+
+            if port.portsc() & 0x13 != 0x03 {
+                boot_log!("! port {} lost enable PORTSC={:#x}", i, port.portsc());
+                continue;
+            }
+
             self.initialize_port(i, port);
         }
     }
@@ -431,11 +448,13 @@ impl XHCIController {
 
         let device_speed = (port.portsc() >> 10) & 0xF;
         let max_packet_size: u16 = match device_speed {
-            1 => 8,
-            2 => 8,
+            1 | 2 => 8,
             3 => 64,
-            4 => 512,
-            _ => 64,
+            4 | 5 => 512,
+            _ => {
+                boot_log!("Port {} error: Unknwon speed ID: {}", index, device_speed);
+                return;
+            }
         };
 
         unsafe {
@@ -480,6 +499,57 @@ impl XHCIController {
             }
         }
 
+        if device_speed == 1 {
+            let Some(buf) = self.command_transfer(
+                &mut ep0_tranfer_ring,
+                enabled_slot_id as u16,
+                0x80,
+                0x06,
+                0x0100,
+                0,
+                8,
+                Some(true),
+            ) else {
+                boot_log!(
+                    "Port {} error: Read of first 8 descriptor bytes failed",
+                    index
+                );
+                return;
+            };
+
+            let mps = unsafe { core::ptr::read_volatile((buf as *const u8).add(8)) };
+
+            dealloc_dma_frame(buf - HHDM_OFFSET.load(Ordering::Relaxed));
+
+            if !matches!(mps, 8 | 16 | 32 | 64) {
+                boot_log!("Port {} error: MPS is invalid", index);
+                return;
+            }
+
+            if mps != 8 {
+                unsafe {
+                    let ctl = input_ctx_virt.cast::<InputControlCtx>();
+                    (*ctl).add_flags = 1 << 1;
+
+                    let ep = input_ctx_virt.add(2 * self.stride as usize).cast::<EpCtx>();
+
+                    (*ep).ep_info2 = ((*ep).ep_info2 & 0xffff) | ((mps as u32) << 16);
+                }
+
+                // Evaluate Context command
+                let cmd = TRB {
+                    dw0: input_ctx_phys as u32,
+                    dw1: (input_ctx_phys >> 32) as u32,
+                    dw2: 0,
+                    dw3: (13 << 10) | ((enabled_slot_id as u32) << 24),
+                };
+
+                if !self.general_command(cmd, index, "Evaluate Context EP0", |_| {}) {
+                    return;
+                }
+            }
+        }
+
         // GET_DESCRIPTOR Device (max packet size and num configurations are unused)
         let (_max_packet_size, _num_configurations, vendor_id, product_id) = match self
             .command_transfer(
@@ -496,6 +566,16 @@ impl XHCIController {
                 let resp = unsafe { core::slice::from_raw_parts(buf_virt as *const u8, 18) };
                 let vid = u16::from_le_bytes([resp[8], resp[9]]);
                 let pid = u16::from_le_bytes([resp[10], resp[11]]);
+
+                boot_log!(
+                    "port {} VID:PID={:04x}:{:04x} class={:02x} mps0={}",
+                    index,
+                    vid,
+                    pid,
+                    resp[4],
+                    resp[7]
+                );
+
                 (resp[7], resp[17], vid, pid)
             }
             _ => {
