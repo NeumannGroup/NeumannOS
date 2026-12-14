@@ -280,9 +280,7 @@ fn run_init() {
         panic!("vfs_open failed for /boot/init");
     }
 
-    if vfs_lseek(fd, 0, SEEK_END) != 0 {
-        panic!("lseek failed for /boot/init");
-    };
+    vfs_lseek(fd, 0, SEEK_END);
 
     let init_elf_size = vfs_lseek(fd, 0, SEEK_CUR);
     if init_elf_size < 0 {

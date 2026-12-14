@@ -51,9 +51,16 @@ fn ps2_present() -> bool {
         let mut data = Port::<u8>::new(0x60);
 
         // drop anything firmware left in the output buffer
-        while cmd.read() & 1 != 0 {
-            data.read();
-        }
+        wait_until(
+            || {
+                let result = cmd.read() & 1 != 0;
+                if result {
+                    data.read();
+                }
+                result
+            },
+            100_000,
+        );
 
         if !wait_input_buffer_clear(&mut cmd) {
             return false;
