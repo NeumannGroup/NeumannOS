@@ -25,4 +25,4 @@ $CC -w -static -D__NO_INLINE__ -O3 $ARCH_FLAGS \
     helloworld.c \
     -Wl,--gc-sections \
     -L../../libxunil/target/$KARCH-unknown-none/release -l:libxunil.a \
-    -o ../../../assets/$KARCH/helloworld.elf
+    -o ../../../assets/$KARCH/helloworld
