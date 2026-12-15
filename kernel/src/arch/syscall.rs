@@ -72,6 +72,7 @@ pub const LINUX_OPENAT: usize = 295;
 // XunilOS-native syscalls (560 offset = 120 (x) + 117 (u) + 110 (n) + 105 (i) + 106 (l))
 pub const XUNIL_BRK: usize = 560 + 12;
 pub const XUNIL_EXECVE: usize = 560 + 59;
+pub const XUNIL_KILL: usize = 560 + 62;
 pub const XUNIL_CLOCK_GETTIME: usize = 560 + 228;
 
 // XunilOS custom syscalls
@@ -774,8 +775,9 @@ fn getcwd(buf: isize, size: isize) -> isize {
     SCHEDULER
         .with_process(pid, |process| -> isize {
             if let Some(address_space) = process.address_space.as_mut() {
-                if process.info.working_directory.clone().len() > size as usize {
-                    return -(Errno::EINVAL as isize); // todo: figure this out
+                let cwd_len = process.info.working_directory.len();
+                if size <= 0 || cwd_len + 1 > size as usize {
+                    return -(Errno::ERANGE as isize);
                 }
 
                 if copy_cstr_to_user(
@@ -946,6 +948,7 @@ pub unsafe extern "C" fn syscall_dispatch(
         XUNIL_IPC_WRITE => ipc_write(arg0, arg1),
         XUNIL_IPC_MANAGE => ipc_manage(arg0, arg1, arg2),
         XUNIL_SHM_OPEN => shm_open(arg0, arg1),
+        XUNIL_KILL => kill(arg0, -9),
         XUNIL_FRAMEBUFFER_SWAP => {
             with_framebuffer(|fb| fb.present());
             0

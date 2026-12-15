@@ -154,7 +154,6 @@ pub fn copy_cstr_to_user(
         return Err(-14);
     }
     let c_string = CString::new(kernel_str).map_err(|_| -14isize)?;
-    let len = c_string.count_bytes();
-    let _ = copy_to_user(mapper, user_ptr, c_string.into_raw() as *const u8, len);
-    Ok(())
+    let len = c_string.count_bytes() + 1;
+    copy_to_user(mapper, user_ptr, c_string.into_raw() as *const u8, len)
 }
