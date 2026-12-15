@@ -832,10 +832,11 @@ fn clock_gettime(_clock_id: isize, buf: isize) -> isize {
         return 0;
     }
 
+    let elapsed = TIMER.now().elapsed();
+    let freq = TIMER_FREQUENCY_HZ as u64;
     let timeval = Timeval {
-        tv_sec: ((TIMER.now().elapsed() / TIMER_FREQUENCY_HZ as u64) + TIMER.get_date_at_boot())
-            as i64,
-        tv_usec: 0,
+        tv_sec: ((elapsed / freq) + TIMER.get_date_at_boot()) as i64,
+        tv_usec: (((elapsed % freq) * 1_000_000) / freq) as i64,
     };
 
     SCHEDULER
