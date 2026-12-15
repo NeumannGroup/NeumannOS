@@ -248,15 +248,13 @@ pub fn vfs_close(fd: i64) -> i32 {
     }
 }
 
-pub fn vfs_write(ptr: *const u8, size: usize, count: usize, fd: i64) -> Option<usize> {
+pub fn vfs_write(ptr: *const u8, count: usize, fd: i64) -> Option<usize> {
     if ptr.is_null() {
         return None;
     }
 
-    let len = size.checked_mul(count)?;
-
     unsafe {
-        let slice = core::slice::from_raw_parts(ptr, len);
+        let slice = core::slice::from_raw_parts(ptr, count);
         #[allow(static_mut_refs)]
         VFS_INSTANCE.as_mut().unwrap().write(fd, slice)
     }

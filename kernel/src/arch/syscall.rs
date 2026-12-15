@@ -293,11 +293,9 @@ fn write_fd(fd: isize, user_buf: isize, count: isize) -> isize {
             )
             .map_err(|_| -(Errno::EFAULT as isize))?;
 
-            Ok(
-                vfs_write(buf.as_ptr(), count as usize, count as usize, fd as i64)
-                    .map(|ret| ret as isize)
-                    .unwrap_or(-(Errno::EIO as isize)),
-            )
+            Ok(vfs_write(buf.as_ptr(), count as usize, fd as i64)
+                .map(|ret| ret as isize)
+                .unwrap_or(-(Errno::EIO as isize)))
         })
         .unwrap_or(Err(-(Errno::EIO as isize)))
         .unwrap_or(-(Errno::EIO as isize))
