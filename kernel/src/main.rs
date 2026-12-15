@@ -277,7 +277,7 @@ fn run_init() {
 
     let fd = vfs_open("/boot/init", "r");
 
-    if fd == -1 {
+    if fd < 0 {
         panic!("vfs_open failed for /boot/init");
     }
 

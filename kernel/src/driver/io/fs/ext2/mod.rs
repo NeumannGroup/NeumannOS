@@ -1,7 +1,4 @@
-use core::f64::math::ceil;
-use core::slice;
-
-use crate::driver::io::{block::BlockDevice, fs::FSError};
+use crate::driver::io::block::BlockDevice;
 use crate::println;
 use alloc::vec;
 use alloc::{sync::Arc, vec::Vec};
@@ -94,7 +91,7 @@ pub fn write_raw_bytes_to_disk(device: Arc<dyn BlockDevice>, offset: u64, data: 
 
 #[repr(C)]
 #[derive(Debug, Clone)]
-struct Ext2Inode {
+pub struct Ext2Inode {
     i_mode: u16,
     i_uid: u16,
     i_size: u32,
@@ -146,7 +143,6 @@ impl Ext2Inode {
             i_faddr: read_u32_from_offset(byte_array, &mut off)?,
             i_osd2: {
                 let osd2 = byte_array[off..off + 12].try_into().ok()?;
-                off += 12;
                 osd2
             },
         })
@@ -204,7 +200,7 @@ impl Ext2Inode {
 }
 
 #[repr(C)]
-struct BlockGroupDescriptor {
+pub struct BlockGroupDescriptor {
     bg_block_bitmap: u32,
     bg_inode_bitmap: u32,
     bg_inode_table: u32,
@@ -228,7 +224,6 @@ impl BlockGroupDescriptor {
             bg_pad: read_u16_from_offset(byte_array, &mut off)?,
             bg_reserved: {
                 let reserved = byte_array[off..off + 12].try_into().ok()?;
-                off += 12;
                 reserved
             },
         })

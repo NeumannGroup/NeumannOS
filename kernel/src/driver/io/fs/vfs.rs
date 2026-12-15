@@ -1,7 +1,4 @@
-use crate::{
-    driver::io::fs::{DirEntry, FILE, FileSystem},
-    println,
-};
+use crate::driver::io::fs::{DirEntry, FILE, FileSystem};
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -48,7 +45,7 @@ pub struct VFS {
 
 impl VFS {
     pub fn new() -> VFS {
-        let mut filesystems = BTreeMap::new();
+        let filesystems = BTreeMap::new();
         VFS {
             files: Vec::new(),
             next_fd: 0,
@@ -224,7 +221,8 @@ impl VFS {
         let file = self.files.iter_mut().find(|f| f.fd == fd)?;
         file.data.extend_from_slice(data);
         file.size = file.data.len();
-        fs.write_file(strip_mount_prefix(&file.path, &mount), &file.data);
+        fs.write_file(strip_mount_prefix(&file.path, &mount), &file.data)
+            .ok()?;
 
         Some(data.len())
     }
@@ -279,7 +277,7 @@ pub extern "C" fn vfs_lseek(fd: i64, offset: i64, whence: i32) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vfs_list_directory(path: &str) -> Option<Vec<DirEntry>> {
+pub fn vfs_list_directory(path: &str) -> Option<Vec<DirEntry>> {
     #[allow(static_mut_refs)]
     unsafe {
         VFS_INSTANCE.as_mut().unwrap().list_directory(path)

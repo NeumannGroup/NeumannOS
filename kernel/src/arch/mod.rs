@@ -4,4 +4,5 @@ pub mod aarch64;
 pub mod x86_64;
 
 pub mod arch;
+pub mod linux;
 pub mod syscall;

@@ -1,5 +1,4 @@
 use crate::config::TIMER_FREQUENCY_HZ;
-use crate::driver::io::block::BlockError;
 use crate::driver::timer::TIMER;
 use crate::{
     driver::io::{
@@ -13,15 +12,10 @@ use crate::{
             },
         },
     },
-    println,
     util::slice_to_array,
 };
 use alloc::vec;
-use alloc::{
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 use core::f64::math::ceil;
 
 pub struct Ext2FileSystem {
@@ -37,7 +31,7 @@ pub struct Ext2FileSystem {
 impl Ext2FileSystem {
     pub fn new(sector: u64, block_device: Arc<dyn BlockDevice>) -> Result<Self, FSError> {
         let block_offset = sector * (block_device.sector_size() as u64);
-        let mut superblock_raw_opt = read_raw_bytes_from_disk(
+        let superblock_raw_opt = read_raw_bytes_from_disk(
             block_device.clone(),
             block_offset + 1024,
             size_of::<Ext2Superblock>() as u32,
@@ -274,14 +268,14 @@ impl Ext2FileSystem {
         return None;
     }
 
-    fn create_file(&self, path: &str) -> Result<(), FSError> {
-        let creation_time =
+    fn create_file(&self, _path: &str) -> Result<(), FSError> {
+        let _creation_time =
             TIMER.now().elapsed() + TIMER.get_date_at_boot() * TIMER_FREQUENCY_HZ as u64;
         return Err(FSError::NotFound);
     }
 
     fn traverse_filesystem_tree(&self, path: &str) -> Result<(u64, Ext2Inode), FSError> {
-        let mut path_parts: Vec<&str> = path
+        let path_parts: Vec<&str> = path
             .split("/")
             .filter(|s| !s.is_empty())
             .collect::<Vec<&str>>();
@@ -349,8 +343,9 @@ impl Ext2FileSystem {
                                 .ok_or(FSError::IOError)?;
                             let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset)
                                 .ok_or(FSError::IOError)?;
-                            let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
-                                .ok_or(FSError::IOError)?;
+                            let _file_type =
+                                read_u8_from_offset(block_data.as_slice(), &mut offset)
+                                    .ok_or(FSError::IOError)?;
 
                             if inode != 0 {
                                 let name_bytes = &block_data[offset..offset + name_len as usize];
@@ -429,7 +424,7 @@ impl Ext2FileSystem {
         current_block: &mut u32,
         indirect_block_n: &mut u32,
         data: &[u8],
-        mut depth: u8,
+        depth: u8,
     ) -> Result<(), FSError> {
         if *indirect_block_n == 0 {
             *indirect_block_n = self.alloc_block().ok_or(FSError::IOError)?;
@@ -627,7 +622,7 @@ impl FileSystem for Ext2FileSystem {
     }
 
     fn list_directory(&self, path: &str) -> Result<Vec<DirEntry>, FSError> {
-        let (inode_n, final_directory_inode) = self.traverse_filesystem_tree(path)?;
+        let (_, final_directory_inode) = self.traverse_filesystem_tree(path)?;
 
         if final_directory_inode.inode_type() != Some(Ext2InodeType::Directory) {
             return Err(FSError::PermissionDenied);
@@ -667,7 +662,7 @@ impl FileSystem for Ext2FileSystem {
                     .ok_or(FSError::IOError)?;
                 let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset)
                     .ok_or(FSError::IOError)?;
-                let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                let _file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
                     .ok_or(FSError::IOError)?;
 
                 if inode != 0 {
@@ -690,11 +685,11 @@ impl FileSystem for Ext2FileSystem {
         Ok(entries)
     }
 
-    fn create_directory(&self, path: &str) -> Result<(), FSError> {
+    fn create_directory(&self, _path: &str) -> Result<(), FSError> {
         Err(FSError::PermissionDenied)
     }
 
-    fn stat(&self, path: &str) -> Result<Vec<u8>, FSError> {
+    fn stat(&self, _path: &str) -> Result<Vec<u8>, FSError> {
         Err(FSError::PermissionDenied)
     }
 

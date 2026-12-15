@@ -2,14 +2,9 @@
 use crate::arch::arch::FRAME_ALLOCATOR;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::paging::create_and_map_multiple_pages;
-use crate::driver::io::fs::DirEntry;
-use crate::driver::io::fs::vfs::{vfs_list_directory, vfs_write};
-use crate::driver::io::input::InputEvent;
-use crate::mm::usercopy::copy_from_user;
-use alloc::vec;
-use alloc::{string::String, vec::Vec};
-use core::cmp::Reverse;
-use core::sync::atomic::Ordering;
+use alloc::{string::String, vec, vec::Vec};
+use core::{cmp::Reverse, sync::atomic::Ordering};
+
 #[cfg(target_arch = "x86_64")]
 use x86_64::{
     PhysAddr, VirtAddr,
@@ -17,17 +12,24 @@ use x86_64::{
 };
 
 use crate::{
+    arch::linux::types::{Errno, OpenFlags, Timeval},
     config::TIMER_FREQUENCY_HZ,
     driver::{
         elf::loader::run_elf,
         graphics::framebuffer::{FRAMEBUFFER, USER_FB_BASE, with_framebuffer},
-        io::fs::vfs::{vfs_close, vfs_lseek, vfs_open, vfs_read},
+        io::{
+            fs::{
+                DirEntry, normalize_path,
+                vfs::{vfs_close, vfs_list_directory, vfs_lseek, vfs_open, vfs_read, vfs_write},
+            },
+            input::InputEvent,
+        },
         ipc::{Permissions, create_port, manage_port, read_port, write_port},
         timer::TIMER,
     },
     mm::{
         shm::{NEXT_SHM_ID, SHM_REGISTRY, SHM_SLOT_SIZE, SharedMemory, USER_SHM_BASE},
-        usercopy::copy_cstr_to_user,
+        usercopy::{copy_cstr_to_user, copy_from_user},
     },
     print, println,
     task::{
@@ -42,7 +44,7 @@ use crate::{
     mm::usercopy::{copy_cstr_from_user, copy_to_user},
 };
 
-// TODO: Linux-native syscalls
+// Linux-native syscalls
 pub const LINUX_READ: usize = 0;
 pub const LINUX_WRITE: usize = 1;
 pub const LINUX_OPEN: usize = 2;
@@ -64,30 +66,13 @@ pub const LINUX_MKDIR: usize = 83;
 pub const LINUX_UNLINK: usize = 87;
 pub const LINUX_GETDENTS64: usize = 217;
 pub const LINUX_CLOCK_GETTIME: usize = 228;
+pub const LINUX_EXIT_GROUP: usize = 231;
+pub const LINUX_OPENAT: usize = 295;
 
 // XunilOS-native syscalls (560 offset = 120 (x) + 117 (u) + 110 (n) + 105 (i) + 106 (l))
-pub const XUNIL_READ: usize = 560 + 0;
-pub const XUNIL_WRITE: usize = 560 + 1;
-pub const XUNIL_OPEN: usize = 560 + 2;
-pub const XUNIL_CLOSE: usize = 560 + 3;
-pub const XUNIL_STAT: usize = 560 + 4;
-pub const XUNIL_LSEEK: usize = 560 + 8;
-pub const XUNIL_MMAP: usize = 560 + 9;
-pub const XUNIL_MUNMAP: usize = 560 + 11;
 pub const XUNIL_BRK: usize = 560 + 12;
-pub const XUNIL_GETPID: usize = 560 + 39;
-pub const XUNIL_FORK: usize = 560 + 57;
 pub const XUNIL_EXECVE: usize = 560 + 59;
-pub const XUNIL_EXIT: usize = 560 + 60;
-pub const XUNIL_WAIT4: usize = 560 + 61;
-pub const XUNIL_KILL: usize = 560 + 62;
-pub const XUNIL_GETCWD: usize = 560 + 79;
-pub const XUNIL_CHDIR: usize = 560 + 80;
-pub const XUNIL_MKDIR: usize = 560 + 83;
-pub const XUNIL_UNLINK: usize = 560 + 87;
-pub const XUNIL_GETDENTS64: usize = 560 + 217;
 pub const XUNIL_CLOCK_GETTIME: usize = 560 + 228;
-pub const XUNIL_EXIT_GROUP: usize = 560 + 231;
 
 // XunilOS custom syscalls
 pub const XUNIL_INPUT_READ: usize = 666;
@@ -103,13 +88,13 @@ pub const XUNIL_FRAMEBUFFER_SWAP: usize = 6666;
 fn map_framebuffer() -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid != 1 {
-        return -1;
+        return -(Errno::EPERM as isize);
     }
 
     let framebuffer = FRAMEBUFFER.lock();
     let fb = match framebuffer.as_ref() {
         Some(fb) => fb,
-        None => return -1,
+        None => return -(Errno::EIO as isize),
     };
 
     let struct_phys = fb.meta.struct_phys;
@@ -123,7 +108,7 @@ fn map_framebuffer() -> isize {
         .with_process(pid, |process| {
             let address_space = match process.address_space.as_mut() {
                 Some(a) => a,
-                None => return -1,
+                None => return -(Errno::EIO as isize),
             };
             #[allow(dead_code, unused_mut, unused_variables)]
             let mut map_page = |virt: u64, phys: u64| -> bool { true };
@@ -165,67 +150,69 @@ fn map_framebuffer() -> isize {
             };
 
             if !map_page(USER_FB_BASE, struct_phys) {
-                return -1;
+                return -(Errno::EIO as isize);
             };
 
             for offset in (0..pixel_map_end - pixel_map_start).step_by(4096) {
                 if !map_page(USER_FB_BASE + 0x1000 + offset, pixel_map_start + offset) {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 };
             }
 
             0
         })
-        .unwrap_or(-1)
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
-fn read(ptr: isize, size: isize, nmemb: isize, fd: isize) -> isize {
+fn read(fd: isize, buf: isize, count: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     SCHEDULER
         .with_process(pid, |process| {
-            let len = size * nmemb;
-            let to_read = vfs_read(fd as i64, len as usize);
+            let to_read = vfs_read(fd as i64, count as usize);
 
             if let Some(read_ptr) = to_read {
                 if let Some(address_space) = process.address_space.as_mut() {
                     if copy_to_user(
                         &mut address_space.mapper,
-                        ptr as *mut u8,
+                        buf as *mut u8,
                         read_ptr.0,
                         read_ptr.1,
                     )
                     .is_err()
                     {
-                        return -1;
+                        return -(Errno::EIO as isize);
                     };
 
-                    return (read_ptr.1 as isize) / size;
+                    return read_ptr.1 as isize;
                 } else {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 }
             } else {
-                return -1;
+                return -(Errno::EIO as isize);
             }
         })
-        .unwrap_or(-1)
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
 fn list_directory(str_ptr: isize, ptr: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     let mut path = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         copy_cstr_from_user(&mut address_space.mapper, str_ptr as *const u8, 256)
     }) {
         Some(Ok(p)) => p,
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 
     match SCHEDULER.with_process(pid, |process| -> isize {
@@ -234,11 +221,11 @@ fn list_directory(str_ptr: isize, ptr: isize) -> isize {
         }
 
         let Some(directory_list) = vfs_list_directory(&path) else {
-            return -1;
+            return -(Errno::EIO as isize);
         };
 
         let Some(address_space) = process.address_space.as_mut() else {
-            return -1;
+            return -(Errno::EIO as isize);
         };
 
         if copy_to_user(
@@ -251,63 +238,69 @@ fn list_directory(str_ptr: isize, ptr: isize) -> isize {
         {
             return directory_list.len() as isize;
         } else {
-            return -1;
+            return -(Errno::EIO as isize);
         };
     }) {
         Some(num) => return num,
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 }
 
-fn open(path: isize, mode: isize) -> isize {
+fn open(path: isize, flags: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
+
+    let open_flags = OpenFlags::from_bits_truncate(flags as u32);
+    let Some(mode) = open_flags.vfs_mode() else {
+        return -(Errno::EINVAL as isize);
+    };
 
     SCHEDULER
         .with_process(pid, |process| {
-            let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+            let address_space = process
+                .address_space
+                .as_mut()
+                .ok_or::<isize>(-(Errno::EIO as isize))?;
             let path = copy_cstr_from_user(&mut address_space.mapper, path as *const u8, 256)?;
-            let mode = copy_cstr_from_user(&mut address_space.mapper, mode as *const u8, 16)?;
 
-            Ok::<isize, isize>(vfs_open(&path, &mode) as isize)
+            Ok::<isize, isize>(vfs_open(&path, mode) as isize)
         })
-        .unwrap_or(Err(-1))
-        .unwrap_or(-1)
+        .unwrap_or(Err(-(Errno::EIO as isize)))
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
-fn write_fd(ptr: isize, size: isize, count: isize, fd: isize) -> isize {
+fn write_fd(fd: isize, user_buf: isize, count: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     SCHEDULER
         .with_process(pid, |process| {
-            let len = (size as usize).checked_mul(count as usize).ok_or(-1isize)?;
-            if len == 0 {
-                return Ok(0isize);
-            }
+            let address_space = process
+                .address_space
+                .as_mut()
+                .ok_or(-(Errno::EIO as isize))?;
 
-            let address_space = process.address_space.as_mut().ok_or(-1isize)?;
-
-            let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; len];
+            let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; count as usize];
             copy_from_user(
                 &mut address_space.mapper,
                 buf.as_mut_ptr(),
-                ptr as *const u8,
-                len,
+                user_buf as *const u8,
+                count as usize,
             )
-            .map_err(|_| -14isize)?;
+            .map_err(|_| -(Errno::EFAULT as isize))?;
 
             Ok(
-                vfs_write(buf.as_ptr(), size as usize, count as usize, fd as i64).unwrap_or(0)
-                    as isize,
+                vfs_write(buf.as_ptr(), count as usize, count as usize, fd as i64)
+                    .map(|ret| ret as isize)
+                    .unwrap_or(-(Errno::EIO as isize)),
             )
         })
-        .unwrap_or(Err(-1))
-        .unwrap_or(-1)
+        .unwrap_or(Err(-(Errno::EIO as isize)))
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
 fn close(fd: isize) -> isize {
@@ -318,11 +311,11 @@ fn input_read(user_ptr: *mut InputEvent, max_events: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
 
     if pid != 1 {
-        return -1;
+        return -(Errno::EPERM as isize);
     }
 
     if max_events <= 0 || user_ptr.is_null() {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     return SCHEDULER
@@ -339,20 +332,20 @@ fn input_read(user_ptr: *mut InputEvent, max_events: isize) -> isize {
 
                     return to_copy as isize;
                 } else {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 };
             } else {
-                return -1;
+                return -(Errno::EIO as isize);
             }
         })
-        .unwrap_or(-1);
+        .unwrap_or(-(Errno::EIO as isize));
 }
 
 pub unsafe fn sbrk(increment: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
 
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     return SCHEDULER
@@ -370,11 +363,11 @@ pub unsafe fn sbrk(increment: isize) -> isize {
             .unwrap_or(old);
 
             if new < heap_base {
-                return -1;
+                return -(Errno::EIO as isize);
             }
             if new > stack_top - 65535 * 4096 {
                 // 262 mib max
-                return -1;
+                return -(Errno::EIO as isize);
             }
 
             if new > old {
@@ -405,7 +398,7 @@ pub unsafe fn sbrk(increment: isize) -> isize {
                         );
                     }
                 } else {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 }
             }
 
@@ -413,26 +406,29 @@ pub unsafe fn sbrk(increment: isize) -> isize {
 
             return old as isize;
         })
-        .unwrap_or(-1);
+        .unwrap_or(-(Errno::EIO as isize));
 }
 
-pub fn exec(arg0: isize) -> isize {
+fn exec(arg0: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     let path = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         copy_cstr_from_user(&mut address_space.mapper, arg0 as *const u8, 256)
     }) {
         Some(Ok(p)) => p,
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 
     let fd = vfs_open(path.as_str(), "r");
     if fd < 0 {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     const SEEK_SET: i32 = 0;
@@ -441,16 +437,16 @@ pub fn exec(arg0: isize) -> isize {
 
     if vfs_lseek(fd, 0, SEEK_END) < 0 {
         vfs_close(fd);
-        return -1;
+        return -(Errno::EIO as isize);
     }
     let size = vfs_lseek(fd, 0, SEEK_CUR);
     if size <= 0 {
         vfs_close(fd);
-        return -1;
+        return -(Errno::EIO as isize);
     }
     if vfs_lseek(fd, 0, SEEK_SET) < 0 {
         vfs_close(fd);
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     let mut buf = vec![0u8; size as usize];
@@ -473,17 +469,17 @@ pub fn exec(arg0: isize) -> isize {
     vfs_close(fd);
 
     if off != buf.len() {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     if run_elf(pid, &buf, true, false).is_err() {
-        -1
+        -(Errno::EIO as isize)
     } else {
         0
     }
 }
 
-pub fn kill(pid: isize, exit_code: isize) -> isize {
+fn kill(pid: isize, exit_code: isize) -> isize {
     let pid = pid as u64;
     println!("PID {} Exited.", pid);
 
@@ -530,11 +526,14 @@ fn ipc_create(name_ptr: isize, default_permissions: isize) -> isize {
     let default_permissions = Permissions::from_bits_retain(default_permissions as u32);
 
     let name = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)
     }) {
         Some(Ok(p)) => p,
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 
     create_port(name, pid, default_permissions);
@@ -548,7 +547,10 @@ fn ipc_read(name_ptr: isize, output_ptr: isize, from: isize) -> isize {
         return 0;
     }
     let name = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)
     }) {
         Some(Ok(p)) => p,
@@ -587,19 +589,22 @@ fn ipc_write(name_ptr: isize, message_ptr: isize) -> isize {
     }
 
     let (name, message) = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         let name = copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)?;
         let message =
             copy_cstr_from_user(&mut address_space.mapper, message_ptr as *const u8, 256)?;
         Ok::<(String, String), isize>((name, message))
     }) {
         Some(Ok((name, message))) => (name, message),
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 
     return match write_port(name, pid, message) {
         true => 0,
-        _ => -1,
+        _ => -(Errno::EIO as isize),
     };
 }
 
@@ -613,22 +618,25 @@ fn ipc_manage(name_ptr: isize, pid_to_set: isize, permissions: isize) -> isize {
     let permissions = Permissions::from_bits_retain(permissions as u32);
 
     let name = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+        let address_space = process
+            .address_space
+            .as_mut()
+            .ok_or::<isize>(-(Errno::EIO as isize))?;
         copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)
     }) {
         Some(Ok(p)) => p,
-        _ => return -1,
+        _ => return -(Errno::EIO as isize),
     };
 
     return match manage_port(name, pid, pid_to_set as u64, permissions) {
         true => 0,
-        _ => -1,
+        _ => -(Errno::EIO as isize),
     };
 }
 
 fn shm_open(name_ptr: isize, size: isize) -> isize {
     if size > (SHM_SLOT_SIZE as f64 * 0.8) as isize {
-        return -1;
+        return -(Errno::EIO as isize);
     }
 
     let pid = current_pid().unwrap_or(0);
@@ -639,7 +647,10 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
 
     SCHEDULER
         .with_process(pid, |process| -> Result<isize, isize> {
-            let address_space = process.address_space.as_mut().ok_or::<isize>(-1)?;
+            let address_space = process
+                .address_space
+                .as_mut()
+                .ok_or::<isize>(-(Errno::EIO as isize))?;
 
             let name = copy_cstr_from_user(&mut address_space.mapper, name_ptr as *const u8, 256)?;
 
@@ -736,7 +747,9 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
 
                 shm_registry.insert(name.clone(), SharedMemory { id, phys_pages });
 
-                let shared_memory = shm_registry.get(&name.clone()).ok_or::<isize>(-1)?;
+                let shared_memory = shm_registry
+                    .get(&name.clone())
+                    .ok_or::<isize>(-(Errno::EIO as isize))?;
                 for (i, page) in shared_memory.phys_pages.iter().enumerate() {
                     map_page(
                         USER_SHM_BASE + shared_memory.id * SHM_SLOT_SIZE + i as u64 * 4096,
@@ -749,15 +762,12 @@ fn shm_open(name_ptr: isize, size: isize) -> isize {
                 Ok(shared_memory.id as isize)
             }
         })
-        .unwrap_or(Err(-1))
-        .unwrap_or(-1)
+        .unwrap_or(Err(-(Errno::EIO as isize)))
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
-fn getcwd(buf: isize) -> isize {
+fn getcwd(buf: isize, size: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
-    if pid != 1 {
-        return -1;
-    }
 
     if pid == 0 {
         return 0;
@@ -766,6 +776,10 @@ fn getcwd(buf: isize) -> isize {
     SCHEDULER
         .with_process(pid, |process| -> isize {
             if let Some(address_space) = process.address_space.as_mut() {
+                if process.info.working_directory.clone().len() > size as usize {
+                    return -(Errno::EINVAL as isize); // todo: figure this out
+                }
+
                 if copy_cstr_to_user(
                     &mut address_space.mapper,
                     process.info.working_directory.clone(),
@@ -773,22 +787,19 @@ fn getcwd(buf: isize) -> isize {
                 )
                 .is_err()
                 {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 };
 
                 return 0;
             } else {
-                return -1;
+                return -(Errno::EIO as isize);
             }
         })
-        .unwrap_or(-1)
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
 fn chdir(buf: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
-    if pid != 1 {
-        return -1;
-    }
 
     if pid == 0 {
         return 0;
@@ -797,24 +808,56 @@ fn chdir(buf: isize) -> isize {
     SCHEDULER
         .with_process(pid, |process| -> isize {
             if let Some(address_space) = process.address_space.as_mut() {
-                let Ok(mut new_path) =
+                let Ok(new_path) =
                     copy_cstr_from_user(&mut address_space.mapper, buf as *const u8, 255)
                 else {
-                    return -1;
+                    return -(Errno::EIO as isize);
                 };
 
-                if new_path.starts_with(".") {
-                    new_path = new_path.replacen(".", &process.info.working_directory, 1);
-                }
-
-                process.info.working_directory = new_path;
+                process.info.working_directory =
+                    normalize_path(new_path, process.info.working_directory.clone());
 
                 return 0;
             } else {
-                return -1;
+                return -(Errno::EIO as isize);
             }
         })
-        .unwrap_or(-1)
+        .unwrap_or(-(Errno::EIO as isize))
+}
+
+fn clock_gettime(_clock_id: isize, buf: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+
+    if pid == 0 {
+        return 0;
+    }
+
+    let timeval = Timeval {
+        tv_sec: ((TIMER.now().elapsed() / TIMER_FREQUENCY_HZ as u64) + TIMER.get_date_at_boot())
+            as i64,
+        tv_usec: 0,
+    };
+
+    SCHEDULER
+        .with_process(pid, |process| -> isize {
+            if let Some(address_space) = process.address_space.as_mut() {
+                if copy_to_user(
+                    &mut address_space.mapper,
+                    buf as *mut u8,
+                    &timeval as *const Timeval as *const u8,
+                    size_of::<Timeval>(),
+                )
+                .is_err()
+                {
+                    return -(Errno::EIO as isize);
+                };
+
+                0
+            } else {
+                return -(Errno::EIO as isize);
+            }
+        })
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
 #[allow(unused_variables)]
@@ -829,9 +872,9 @@ pub unsafe extern "C" fn syscall_dispatch(
     arg5: isize,
 ) -> isize {
     match num {
-        XUNIL_BRK => unsafe { sbrk(arg0) },
-        XUNIL_READ => read(arg0, arg1, arg2, arg3) as isize,
-        XUNIL_WRITE => {
+        // Linux syscalls
+        LINUX_READ => read(arg0, arg1, arg2) as isize,
+        LINUX_WRITE => {
             if arg0 == 1 {
                 let buf_ptr = arg1 as *const u8;
                 let len = arg2 as usize;
@@ -848,49 +891,68 @@ pub unsafe extern "C" fn syscall_dispatch(
                 }
                 return len as isize;
             } else {
-                return write_fd(arg0, arg1, arg2, arg3);
+                return write_fd(arg0, arg1, arg2);
             }
         }
-        XUNIL_CHDIR => chdir(arg0),
-        XUNIL_GETCWD => getcwd(arg0),
-        XUNIL_GETDENTS64 => list_directory(arg0, arg1),
-        XUNIL_OPEN => open(arg0, arg1),
-        XUNIL_CLOSE => close(arg0),
-        XUNIL_LSEEK => vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) as isize,
-        XUNIL_EXIT => {
-            if let Some(current_pid) = current_pid() {
-                kill(current_pid as isize, arg0)
-            } else {
-                -1
-            }
-        }
-        XUNIL_SLEEP => sleep(arg0),
-        XUNIL_EXECVE => exec(arg0),
-        XUNIL_CLOCK_GETTIME => {
-            (TIMER.now().elapsed() + TIMER.get_date_at_boot() * TIMER_FREQUENCY_HZ as u64) as isize
-        }
-        XUNIL_MAP_FRAMEBUFFER => map_framebuffer(),
-        XUNIL_INPUT_READ => input_read(arg0 as *mut InputEvent, arg1),
-        XUNIL_GETPID => {
+        LINUX_OPEN => open(arg0, arg1),
+        LINUX_OPENAT => open(arg1, arg2), // ignore dirfd, unsupported
+        LINUX_CLOSE => close(arg0),
+        LINUX_STAT => -(Errno::ENOSYS as isize),
+        LINUX_LSEEK => vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) as isize,
+        LINUX_MMAP => -(Errno::ENOSYS as isize),
+        LINUX_MUNMAP => -(Errno::ENOSYS as isize),
+        LINUX_BRK => unsafe { sbrk(arg0) },
+        LINUX_GETPID => {
             let pid = current_pid().unwrap_or(0);
 
             match pid {
-                0 => return -1,
+                0 => return -(Errno::EIO as isize),
                 _ => return pid as isize,
             }
         }
+        LINUX_FORK => -(Errno::ENOSYS as isize),
+        LINUX_EXECVE => -(Errno::ENOSYS as isize),
+        LINUX_EXIT => {
+            if let Some(current_pid) = current_pid() {
+                kill(current_pid as isize, arg0)
+            } else {
+                -(Errno::EIO as isize)
+            }
+        }
+        LINUX_EXIT_GROUP => {
+            if let Some(current_pid) = current_pid() {
+                kill(current_pid as isize, arg0)
+            } else {
+                -(Errno::EIO as isize)
+            }
+        }
+        LINUX_WAIT4 => -(Errno::ENOSYS as isize),
+        LINUX_KILL => -(Errno::ENOSYS as isize),
+        LINUX_GETCWD => getcwd(arg0, arg1),
+        LINUX_CHDIR => chdir(arg0),
+        LINUX_MKDIR => -(Errno::ENOSYS as isize),
+        LINUX_UNLINK => -(Errno::ENOSYS as isize),
+        LINUX_GETDENTS64 => list_directory(arg0, arg1),
+        LINUX_CLOCK_GETTIME => clock_gettime(arg0, arg1),
+
+        // xunil syscalls
+        XUNIL_BRK => unsafe { sbrk(arg0) },
+        XUNIL_SLEEP => sleep(arg0),
+        XUNIL_EXECVE => exec(arg0),
+        XUNIL_CLOCK_GETTIME => clock_gettime(arg0, arg1),
+        XUNIL_MAP_FRAMEBUFFER => map_framebuffer(),
+        XUNIL_INPUT_READ => input_read(arg0 as *mut InputEvent, arg1),
         XUNIL_IPC_CREATE => ipc_create(arg0, arg1),
         XUNIL_IPC_READ => ipc_read(arg0, arg1, arg2),
         XUNIL_IPC_WRITE => ipc_write(arg0, arg1),
         XUNIL_IPC_MANAGE => ipc_manage(arg0, arg1, arg2),
         XUNIL_SHM_OPEN => shm_open(arg0, arg1),
-        XUNIL_KILL => kill(arg0, -9),
         XUNIL_FRAMEBUFFER_SWAP => {
             with_framebuffer(|fb| fb.present());
             0
         }
 
-        _ => -38, // syscall not found
+        _ => -(Errno::ENOSYS as isize), // syscall not found
     }
 }
 

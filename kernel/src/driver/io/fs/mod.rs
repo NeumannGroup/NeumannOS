@@ -1,4 +1,3 @@
-#![allow(warnings)]
 use alloc::{string::String, vec::Vec};
 
 pub mod ext2;
@@ -35,6 +34,7 @@ pub struct DirEntry {
     pub name: [u8; 255],
 }
 
+#[allow(dead_code)]
 pub struct Entry {
     is_dir: bool,
     name: String,
@@ -47,6 +47,25 @@ pub enum FSError {
     PermissionDenied,
     IOError,
     InvalidPath,
+}
+
+pub fn normalize_path(mut path: String, working_directory: String) -> String {
+    if path.starts_with("./") {
+        path = path.replacen("./", &working_directory, 1);
+    }
+
+    if path.starts_with("../") {
+        path = path.replacen(
+            "../",
+            &working_directory
+                .rsplit_once("/")
+                .map(|(b, _)| b)
+                .unwrap_or(&working_directory),
+            1,
+        );
+    }
+
+    return path;
 }
 
 pub trait FileSystem {
