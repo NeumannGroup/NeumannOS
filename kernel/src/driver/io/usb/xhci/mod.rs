@@ -208,16 +208,20 @@ impl XHCIController {
     }
 
     pub fn initialize_ports(&mut self) {
-        crate::println!("Initializing {} ports", self.max_ports);
+        boot_log!("Initializing {} ports", self.max_ports);
 
         for i in 0..self.max_ports {
             let port = self.regs.port(i);
             port.set_portsc(port.neutral_portsc() | (1 << 9)); // power on
         }
 
-        for _ in 0..1_000_000 {
+        for _ in 0..100_000_000 {
             spin_loop();
         }
+
+        let regs = self.regs.clone();
+
+        let mf = || regs.read32(regs.rtsoff as u64) & 0x3FFF;
 
         for i in 0..self.max_ports {
             let port = self.regs.port(i);
@@ -245,11 +249,13 @@ impl XHCIController {
                 continue;
             }
 
-            let mf = || self.regs.read32(self.regs.rtsoff as u64) & 0x3FFF;
             let start = mf();
 
             // MF increments per 125 microsecond
-            if !wait_until(|| mf().wrapping_sub(start) >= (50000 / 125), 10_000_00) {
+            if !wait_until(
+                || (mf().wrapping_sub(start) & 0x3FFF) >= (50000 / 125),
+                10_000_000,
+            ) {
                 boot_log!("Port {}: MF stalled", i);
                 return;
             }
@@ -517,7 +523,7 @@ impl XHCIController {
                 return;
             };
 
-            let mps = unsafe { core::ptr::read_volatile((buf as *const u8).add(8)) };
+            let mps = unsafe { core::ptr::read_volatile((buf as *const u8).add(7)) };
 
             dealloc_dma_frame(buf - HHDM_OFFSET.load(Ordering::Relaxed));
 
