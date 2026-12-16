@@ -19,7 +19,10 @@ use limine::{
 };
 
 use crate::{
-    arch::arch::{HHDM_OFFSET, infinite_idle, init, kernel_crash, serial_print},
+    arch::{
+        arch::{HHDM_OFFSET, infinite_idle, init, kernel_crash, serial_print},
+        linux::types::OpenFlags,
+    },
     driver::{
         elf::loader::run_elf,
         graphics::{
@@ -275,25 +278,32 @@ fn run_init() {
     const SEEK_CUR: i32 = 1;
     const SEEK_END: i32 = 2;
 
-    let fd = vfs_open("/boot/init", "r");
+    let fd = match vfs_open("/boot/init", OpenFlags::from_bits_truncate(0)) {
+        Ok(fd) => fd,
+        Err(errno) => panic!(
+            "vfs_open failed for /boot/init, errno: {}",
+            -(errno as isize)
+        ),
+    };
 
-    if fd < 0 {
-        panic!("vfs_open failed for /boot/init");
-    }
+    match vfs_lseek(fd, 0, SEEK_END) {
+        Ok(size) => size,
+        Err(errno) => panic!("lseek failed for /boot/init, errno: {}", -(errno as isize)),
+    };
 
-    vfs_lseek(fd, 0, SEEK_END);
+    let init_elf_size = match vfs_lseek(fd, 0, SEEK_CUR) {
+        Ok(size) => size,
+        Err(errno) => panic!("ftell failed for /boot/init, errno: {}", -(errno as isize)),
+    };
 
-    let init_elf_size = vfs_lseek(fd, 0, SEEK_CUR);
-    if init_elf_size < 0 {
-        panic!("ftell failed for /boot/init");
-    }
+    match vfs_lseek(fd, 0, SEEK_SET) {
+        Ok(size) => size,
+        Err(errno) => panic!("lseek failed for /boot/init, errno: {}", -(errno as isize)),
+    };
 
-    if vfs_lseek(fd, 0, SEEK_SET) != 0 {
-        panic!("lseek failed for /boot/init");
-    }
-
-    let Some((file_content, read)) = vfs_read(fd, init_elf_size as usize) else {
-        panic!("Could not read /boot/init");
+    let (file_content, read) = match vfs_read(fd, init_elf_size as usize) {
+        Ok((file_content, read)) => (file_content, read),
+        Err(errno) => panic!("Could not read /boot/init, errno: {}", -(errno as isize)),
     };
 
     if read != init_elf_size as usize {

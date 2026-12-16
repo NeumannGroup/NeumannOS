@@ -65,23 +65,6 @@ bitflags! {
     }
 }
 
-impl OpenFlags {
-    pub const O_RDONLY: OpenFlags = OpenFlags::empty();
-
-    pub fn access_mode(self) -> u32 {
-        self.bits() & 0x3
-    }
-
-    pub fn vfs_mode(self) -> Option<&'static str> {
-        match self.access_mode() {
-            0 => Some("r"),
-            1 => Some("w"),
-            2 => Some("r+"),
-            _ => None,
-        }
-    }
-}
-
 #[repr(C)]
 pub struct Timeval {
     pub tv_sec: i64,

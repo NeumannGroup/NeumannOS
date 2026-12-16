@@ -1,4 +1,11 @@
-use crate::driver::io::fs::{DirEntry, FILE, FileSystem};
+use crate::{
+    arch::linux::types::{Errno, OpenFlags},
+    driver::io::fs::{
+        DirEntry,
+        FSError::{IOError, InvalidPath, NotFound, PermissionDenied},
+        FileSystem, Inode,
+    },
+};
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -38,7 +45,7 @@ fn strip_mount_prefix<'a>(path: &'a str, mount: &str) -> &'a str {
 }
 
 pub struct VFS {
-    files: Vec<FILE>,
+    inodes: Vec<Inode>,
     next_fd: i64,
     pub filesystems: BTreeMap<String, Arc<dyn FileSystem>>,
 }
@@ -47,7 +54,7 @@ impl VFS {
     pub fn new() -> VFS {
         let filesystems = BTreeMap::new();
         VFS {
-            files: Vec::new(),
+            inodes: Vec::new(),
             next_fd: 0,
             filesystems,
         }
@@ -71,20 +78,25 @@ impl VFS {
         return None;
     }
 
-    fn list_directory(&mut self, path: &str) -> Option<Vec<DirEntry>> {
-        let (mount, fs) = match self.get_filesystem_with_mount(path) {
-            Some(pair) => pair,
-            None => return None,
+    fn list_directory(&mut self, fd: i64) -> Result<Vec<DirEntry>, Errno> {
+        let Some(file) = self.inodes.iter_mut().find(|inode| inode.fd == fd) else {
+            return Err(Errno::EINVAL);
         };
 
-        if let Some(directory_list) = fs.list_directory(strip_mount_prefix(path, &mount)).ok() {
-            return Some(directory_list);
-        } else {
-            return None;
+        let fs = file.fs.clone();
+
+        match fs.list_directory(&file.path) {
+            Ok(directory_list) => Ok(directory_list),
+            Err(e) => match e {
+                NotFound => Err(Errno::ENOENT),
+                PermissionDenied => Err(Errno::EACCES),
+                InvalidPath => Err(Errno::EINVAL),
+                IOError => Err(Errno::EIO),
+            },
         }
     }
 
-    fn open(&mut self, path: &str, mode: &str) -> i64 {
+    fn open(&mut self, path: &str, flags: OpenFlags) -> Result<i64, Errno> {
         crate::boot_trace!(
             "VFS open {} mounted /boot={} /={}",
             path,
@@ -95,70 +107,70 @@ impl VFS {
             Some(pair) => pair,
             None => {
                 crate::boot_trace!("! VFS no matching mount for {}", path);
-                return -1;
+                return Err(Errno::EINVAL);
             }
         };
         let relative = strip_mount_prefix(path, &mount);
         crate::boot_trace!("VFS mount={} path={}", mount, relative);
 
-        let is_write = mode.contains("w") || mode.contains("a");
-
         if let Some(file) = self
-            .files
+            .inodes
             .iter_mut()
-            .find(|file| file.path.as_str() == path)
+            .find(|inode| inode.path.as_str() == path)
         {
             file.cursor = 0;
-            file.writable = is_write;
+            file.flags = flags;
 
-            return file.fd;
+            return Ok(file.fd);
         }
 
         let fd = self.next_fd;
         self.next_fd += 1;
 
-        let data = match fs.read_file(relative) {
-            Ok(data) => data,
+        let (inode_type, data) = match fs.read_path(relative) {
+            Ok((inode_type, data)) => (inode_type, data),
             Err(err) => {
                 crate::boot_trace!("! VFS read_file({:?}) failed: {:?}", relative, err);
-                return -1;
+                return Err(Errno::EIO);
             }
         };
         crate::boot_trace!("VFS loaded {} bytes fd={}", data.len(), fd);
 
-        let file = FILE {
+        let file = Inode {
             path: path.to_string(),
             data: data.to_vec(),
             cursor: 0,
-            writable: is_write,
+            flags,
             fd,
+            inode_type: inode_type,
             size: data.len(),
+            fs,
         };
 
-        self.files.push(file);
+        self.inodes.push(file);
 
-        fd
+        Ok(fd)
     }
 
-    fn close(&mut self, fd: i64) -> i32 {
-        if let Some(file_pos) = self.files.iter().position(|file| file.fd == fd) {
-            self.files.remove(file_pos);
-            0
+    fn close(&mut self, fd: i64) -> Result<(), Errno> {
+        if let Some(file_pos) = self.inodes.iter().position(|inode| inode.fd == fd) {
+            self.inodes.remove(file_pos);
+            Ok(())
         } else {
-            -1
+            Err(Errno::EINVAL)
         }
     }
 
-    fn lseek(&mut self, fd: i64, offset: i64, whence: i32) -> i64 {
-        let f = match self.files.iter_mut().find(|file| file.fd == fd) {
+    fn lseek(&mut self, fd: i64, offset: i64, whence: i32) -> Result<i64, Errno> {
+        let f = match self.inodes.iter_mut().find(|inode| inode.fd == fd) {
             Some(f) => f,
-            None => return -1,
+            None => return Err(Errno::EINVAL),
         };
 
         let new_pos = match whence {
             0 => {
                 if offset < 0 {
-                    return -1;
+                    return Err(Errno::EINVAL);
                 }
                 offset as usize
             }
@@ -166,7 +178,7 @@ impl VFS {
                 let cur = f.cursor as i64;
                 let pos = cur.saturating_add(offset);
                 if pos < 0 {
-                    return -1;
+                    return Err(Errno::EINVAL);
                 }
                 pos as usize
             }
@@ -174,25 +186,25 @@ impl VFS {
                 let end = f.size as i64;
                 let pos = end.saturating_add(offset);
                 if pos < 0 {
-                    return -1;
+                    return Err(Errno::EINVAL);
                 }
                 pos as usize
             }
-            _ => return -1,
+            _ => return Err(Errno::EINVAL),
         };
 
         if new_pos > f.size {
-            return -1;
+            return Err(Errno::EINVAL);
         }
 
         f.cursor = new_pos;
-        f.cursor as i64
+        Ok(f.cursor as i64)
     }
 
-    fn read(&mut self, fd: i64, len: usize) -> Option<(*const u8, usize)> {
-        if let Some(f) = self.files.iter_mut().find(|file| file.fd == fd) {
+    fn read(&mut self, fd: i64, len: usize) -> Result<(*const u8, usize), Errno> {
+        if let Some(f) = self.inodes.iter_mut().find(|inode| inode.fd == fd) {
             if f.cursor > f.size {
-                return Some((f.data.as_ptr(), 0));
+                return Ok((f.data.as_ptr(), 0));
             }
 
             let available = f.size - f.cursor;
@@ -201,30 +213,43 @@ impl VFS {
             let src = unsafe { f.data.as_ptr().add(f.cursor) };
             f.cursor = f.cursor.saturating_add(to_read);
 
-            Some((src, to_read))
+            Ok((src, to_read))
         } else {
-            None
+            return Err(Errno::EINVAL);
         }
     }
 
-    fn write(&mut self, fd: i64, data: &[u8]) -> Option<usize> {
+    fn write(&mut self, fd: i64, data: &[u8]) -> Result<usize, Errno> {
         let path = {
-            let file = self.files.iter_mut().find(|f| f.fd == fd)?;
-            if !file.writable {
-                return None;
+            let file = self
+                .inodes
+                .iter_mut()
+                .find(|f| f.fd == fd)
+                .ok_or(Errno::EINVAL)?;
+            if file.is_dir() {
+                return Err(Errno::EISDIR);
+            }
+            if !file.writable() {
+                return Err(Errno::EACCES);
             }
             file.path.clone()
         };
 
-        let (mount, fs) = self.get_filesystem_with_mount(&path)?;
+        let (mount, fs) = self.get_filesystem_with_mount(&path).ok_or(Errno::EINVAL)?;
 
-        let file = self.files.iter_mut().find(|f| f.fd == fd)?;
+        let file = self
+            .inodes
+            .iter_mut()
+            .find(|f| f.fd == fd)
+            .ok_or(Errno::EINVAL)?;
+
         file.data.extend_from_slice(data);
         file.size = file.data.len();
         fs.write_file(strip_mount_prefix(&file.path, &mount), &file.data)
-            .ok()?;
+            .ok()
+            .ok_or(Errno::EIO)?;
 
-        Some(data.len())
+        Ok(data.len())
     }
 }
 
@@ -234,23 +259,23 @@ pub fn init_vfs() {
     unsafe { VFS_INSTANCE = Some(VFS::new()) }
 }
 
-pub fn vfs_open(path: &str, mode: &str) -> i64 {
+pub fn vfs_open(path: &str, flags: OpenFlags) -> Result<i64, Errno> {
     #[allow(static_mut_refs)]
     unsafe {
-        VFS_INSTANCE.as_mut().unwrap().open(path, mode)
+        VFS_INSTANCE.as_mut().unwrap().open(path, flags)
     }
 }
 
-pub fn vfs_close(fd: i64) -> i32 {
+pub fn vfs_close(fd: i64) -> Result<(), Errno> {
     #[allow(static_mut_refs)]
     unsafe {
         VFS_INSTANCE.as_mut().unwrap().close(fd)
     }
 }
 
-pub fn vfs_write(ptr: *const u8, count: usize, fd: i64) -> Option<usize> {
+pub fn vfs_write(ptr: *const u8, count: usize, fd: i64) -> Result<usize, Errno> {
     if ptr.is_null() {
-        return None;
+        return Err(Errno::EINVAL);
     }
 
     unsafe {
@@ -260,14 +285,14 @@ pub fn vfs_write(ptr: *const u8, count: usize, fd: i64) -> Option<usize> {
     }
 }
 
-pub fn vfs_read(fd: i64, len: usize) -> Option<(*const u8, usize)> {
+pub fn vfs_read(fd: i64, len: usize) -> Result<(*const u8, usize), Errno> {
     #[allow(static_mut_refs)]
     unsafe {
         VFS_INSTANCE.as_mut().unwrap().read(fd, len)
     }
 }
 
-pub extern "C" fn vfs_lseek(fd: i64, offset: i64, whence: i32) -> i64 {
+pub fn vfs_lseek(fd: i64, offset: i64, whence: i32) -> Result<i64, Errno> {
     #[allow(static_mut_refs)]
     unsafe {
         VFS_INSTANCE.as_mut().unwrap().lseek(fd, offset, whence)
@@ -275,9 +300,9 @@ pub extern "C" fn vfs_lseek(fd: i64, offset: i64, whence: i32) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub fn vfs_list_directory(path: &str) -> Option<Vec<DirEntry>> {
+pub fn vfs_list_directory(fd: i64) -> Result<Vec<DirEntry>, Errno> {
     #[allow(static_mut_refs)]
     unsafe {
-        VFS_INSTANCE.as_mut().unwrap().list_directory(path)
+        VFS_INSTANCE.as_mut().unwrap().list_directory(fd)
     }
 }

@@ -19,7 +19,7 @@ use crate::{
         graphics::framebuffer::{FRAMEBUFFER, USER_FB_BASE, with_framebuffer},
         io::{
             fs::{
-                DirEntry, normalize_path,
+                normalize_path,
                 vfs::{vfs_close, vfs_list_directory, vfs_lseek, vfs_open, vfs_read, vfs_write},
             },
             input::InputEvent,
@@ -172,26 +172,25 @@ fn read(fd: isize, buf: isize, count: isize) -> isize {
     }
 
     SCHEDULER
-        .with_process(pid, |process| {
-            let to_read = vfs_read(fd as i64, count as usize);
+        .with_process(pid, |process| -> isize {
+            let read_ptr = match vfs_read(fd as i64, count as usize) {
+                Ok(read_ptr) => read_ptr,
+                Err(errno) => return -(errno as isize),
+            };
 
-            if let Some(read_ptr) = to_read {
-                if let Some(address_space) = process.address_space.as_mut() {
-                    if copy_to_user(
-                        &mut address_space.mapper,
-                        buf as *mut u8,
-                        read_ptr.0,
-                        read_ptr.1,
-                    )
-                    .is_err()
-                    {
-                        return -(Errno::EIO as isize);
-                    };
-
-                    return read_ptr.1 as isize;
-                } else {
+            if let Some(address_space) = process.address_space.as_mut() {
+                if copy_to_user(
+                    &mut address_space.mapper,
+                    buf as *mut u8,
+                    read_ptr.0,
+                    read_ptr.1,
+                )
+                .is_err()
+                {
                     return -(Errno::EIO as isize);
-                }
+                };
+
+                return read_ptr.1 as isize;
             } else {
                 return -(Errno::EIO as isize);
             }
@@ -199,52 +198,37 @@ fn read(fd: isize, buf: isize, count: isize) -> isize {
         .unwrap_or(-(Errno::EIO as isize))
 }
 
-fn list_directory(str_ptr: isize, ptr: isize) -> isize {
+fn list_directory(fd: isize, buf: isize, size: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
     if pid == 0 {
         return -(Errno::EIO as isize);
     }
 
-    let mut path = match SCHEDULER.with_process(pid, |process| {
-        let address_space = process
-            .address_space
-            .as_mut()
-            .ok_or::<isize>(-(Errno::EIO as isize))?;
-        copy_cstr_from_user(&mut address_space.mapper, str_ptr as *const u8, 256)
-    }) {
-        Some(Ok(p)) => p,
-        _ => return -(Errno::EIO as isize),
-    };
+    SCHEDULER
+        .with_process(pid, |process| -> isize {
+            let directory_list = match vfs_list_directory(fd as i64) {
+                Ok(directory_list) => directory_list,
+                Err(errno) => return -(errno as isize),
+            };
 
-    match SCHEDULER.with_process(pid, |process| -> isize {
-        if path.starts_with(".") {
-            path = path.replacen(".", &process.info.working_directory, 1);
-        }
+            let Some(address_space) = process.address_space.as_mut() else {
+                return -(Errno::EIO as isize);
+            };
 
-        let Some(directory_list) = vfs_list_directory(&path) else {
-            return -(Errno::EIO as isize);
-        };
-
-        let Some(address_space) = process.address_space.as_mut() else {
-            return -(Errno::EIO as isize);
-        };
-
-        if copy_to_user(
-            &mut address_space.mapper,
-            ptr as *mut u8,
-            directory_list.as_ptr() as *const u8,
-            size_of::<DirEntry>() * directory_list.len(),
-        )
-        .is_ok()
-        {
-            return directory_list.len() as isize;
-        } else {
-            return -(Errno::EIO as isize);
-        };
-    }) {
-        Some(num) => return num,
-        _ => return -(Errno::EIO as isize),
-    };
+            if copy_to_user(
+                &mut address_space.mapper,
+                buf as *mut u8,
+                directory_list.as_ptr() as *const u8,
+                size as usize,
+            )
+            .is_ok()
+            {
+                return size as isize;
+            } else {
+                return -(Errno::EIO as isize);
+            };
+        })
+        .unwrap_or(-(Errno::EIO as isize))
 }
 
 fn open(path: isize, flags: isize) -> isize {
@@ -254,21 +238,29 @@ fn open(path: isize, flags: isize) -> isize {
     }
 
     let open_flags = OpenFlags::from_bits_truncate(flags as u32);
-    let Some(mode) = open_flags.vfs_mode() else {
-        return -(Errno::EINVAL as isize);
-    };
 
     SCHEDULER
         .with_process(pid, |process| {
-            let address_space = process
+            let address_space = match process
                 .address_space
                 .as_mut()
-                .ok_or::<isize>(-(Errno::EIO as isize))?;
-            let path = copy_cstr_from_user(&mut address_space.mapper, path as *const u8, 256)?;
+                .ok_or::<isize>(-(Errno::EIO as isize))
+            {
+                Ok(address_space) => address_space,
+                Err(_) => return -(Errno::EIO as isize),
+            };
 
-            Ok::<isize, isize>(vfs_open(&path, mode) as isize)
+            let path = match copy_cstr_from_user(&mut address_space.mapper, path as *const u8, 256)
+            {
+                Ok(path) => path,
+                Err(_) => return -(Errno::EIO as isize),
+            };
+
+            match vfs_open(&path, open_flags) {
+                Ok(fd) => fd as isize,
+                Err(errno) => -(errno as isize),
+            }
         })
-        .unwrap_or(Err(-(Errno::EIO as isize)))
         .unwrap_or(-(Errno::EIO as isize))
 }
 
@@ -280,30 +272,35 @@ fn write_fd(fd: isize, user_buf: isize, count: isize) -> isize {
 
     SCHEDULER
         .with_process(pid, |process| {
-            let address_space = process
-                .address_space
-                .as_mut()
-                .ok_or(-(Errno::EIO as isize))?;
+            let Some(address_space) = process.address_space.as_mut() else {
+                return -(Errno::EIO as isize);
+            };
 
             let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; count as usize];
-            copy_from_user(
+            if copy_from_user(
                 &mut address_space.mapper,
                 buf.as_mut_ptr(),
                 user_buf as *const u8,
                 count as usize,
             )
-            .map_err(|_| -(Errno::EFAULT as isize))?;
+            .is_err()
+            {
+                return -(Errno::EFAULT as isize);
+            }
 
-            Ok(vfs_write(buf.as_ptr(), count as usize, fd as i64)
-                .map(|ret| ret as isize)
-                .unwrap_or(-(Errno::EIO as isize)))
+            match vfs_write(buf.as_ptr(), count as usize, fd as i64) {
+                Ok(len) => len as isize,
+                Err(errno) => -(errno as isize),
+            }
         })
-        .unwrap_or(Err(-(Errno::EIO as isize)))
         .unwrap_or(-(Errno::EIO as isize))
 }
 
 fn close(fd: isize) -> isize {
-    vfs_close(fd as i64) as isize
+    match vfs_close(fd as i64) {
+        Ok(_) => 0,
+        Err(errno) => -(errno as isize),
+    }
 }
 
 fn input_read(user_ptr: *mut InputEvent, max_events: isize) -> isize {
@@ -425,7 +422,11 @@ fn exec(arg0: isize) -> isize {
         _ => return -(Errno::EIO as isize),
     };
 
-    let fd = vfs_open(path.as_str(), "r");
+    let fd = match vfs_open(path.as_str(), OpenFlags::from_bits_truncate(0)) {
+        Ok(fd) => fd,
+        Err(errno) => return -(errno as isize),
+    };
+
     if fd < 0 {
         return -(Errno::EIO as isize);
     }
@@ -434,17 +435,29 @@ fn exec(arg0: isize) -> isize {
     const SEEK_CUR: i32 = 1;
     const SEEK_END: i32 = 2;
 
-    if vfs_lseek(fd, 0, SEEK_END) < 0 {
-        vfs_close(fd);
+    if match vfs_lseek(fd, 0, SEEK_END) {
+        Ok(ret) => ret,
+        Err(errno) => return -(errno as isize),
+    } < 0
+    {
+        let _ = vfs_close(fd);
         return -(Errno::EIO as isize);
     }
-    let size = vfs_lseek(fd, 0, SEEK_CUR);
+    let size = match vfs_lseek(fd, 0, SEEK_CUR) {
+        Ok(ret) => ret,
+        Err(errno) => return -(errno as isize),
+    };
+
     if size <= 0 {
-        vfs_close(fd);
+        let _ = vfs_close(fd);
         return -(Errno::EIO as isize);
     }
-    if vfs_lseek(fd, 0, SEEK_SET) < 0 {
-        vfs_close(fd);
+    if match vfs_lseek(fd, 0, SEEK_SET) {
+        Ok(ret) => ret,
+        Err(errno) => return -(errno as isize),
+    } < 0
+    {
+        let _ = vfs_close(fd);
         return -(Errno::EIO as isize);
     }
 
@@ -453,7 +466,7 @@ fn exec(arg0: isize) -> isize {
 
     while off < buf.len() {
         let want = buf.len() - off;
-        let Some((src, n)) = vfs_read(fd, want) else {
+        let Ok((src, n)) = vfs_read(fd, want) else {
             break;
         };
         if n == 0 {
@@ -465,7 +478,10 @@ fn exec(arg0: isize) -> isize {
         off += n;
     }
 
-    vfs_close(fd);
+    match vfs_close(fd) {
+        Ok(_) => {}
+        Err(errno) => return -(errno as isize),
+    };
 
     if off != buf.len() {
         return -(Errno::EIO as isize);
@@ -899,7 +915,10 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_OPENAT => open(arg1, arg2), // ignore dirfd, unsupported
         LINUX_CLOSE => close(arg0),
         LINUX_STAT => -(Errno::ENOSYS as isize),
-        LINUX_LSEEK => vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) as isize,
+        LINUX_LSEEK => match vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) {
+            Ok(_) => 0,
+            Err(errno) => -(errno as isize),
+        },
         LINUX_MMAP => -(Errno::ENOSYS as isize),
         LINUX_MUNMAP => -(Errno::ENOSYS as isize),
         LINUX_BRK => unsafe { sbrk(arg0) },
@@ -933,7 +952,7 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_CHDIR => chdir(arg0),
         LINUX_MKDIR => -(Errno::ENOSYS as isize),
         LINUX_UNLINK => -(Errno::ENOSYS as isize),
-        LINUX_GETDENTS64 => list_directory(arg0, arg1),
+        LINUX_GETDENTS64 => list_directory(arg0, arg1, arg2),
         LINUX_CLOCK_GETTIME => clock_gettime(arg0, arg1),
 
         // xunil syscalls

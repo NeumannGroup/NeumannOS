@@ -1,4 +1,5 @@
 use crate::config::TIMER_FREQUENCY_HZ;
+use crate::driver::io::fs::InodeType;
 use crate::driver::timer::TIMER;
 use crate::{
     driver::io::{
@@ -479,7 +480,7 @@ impl Ext2FileSystem {
 }
 
 impl FileSystem for Ext2FileSystem {
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FSError> {
+    fn read_path(&self, path: &str) -> Result<(InodeType, Vec<u8>), FSError> {
         let (inode_n, inode) = self.traverse_filesystem_tree(path)?;
 
         crate::boot_trace!(
@@ -488,9 +489,24 @@ impl FileSystem for Ext2FileSystem {
             inode.i_mode,
             inode.i_size
         );
-        if inode.inode_type() != Some(Ext2InodeType::File) {
-            crate::boot_trace!("! ext2 target is not a regular file");
-            return Err(FSError::PermissionDenied);
+
+        let Some(inode_type) = inode.inode_type() else {
+            return Err(FSError::IOError);
+        };
+
+        if inode_type != Ext2InodeType::File {
+            return Ok((
+                match inode_type {
+                    Ext2InodeType::FIFO => InodeType::FIFO,
+                    Ext2InodeType::CharDevice => InodeType::CharDevice,
+                    Ext2InodeType::Directory => InodeType::Directory,
+                    Ext2InodeType::BlockDevice => InodeType::BlockDevice,
+                    Ext2InodeType::File => InodeType::File, // not possible but rust requires it
+                    Ext2InodeType::SymbolicLink => InodeType::SymbolicLink,
+                    Ext2InodeType::UnixSocket => InodeType::UnixSocket,
+                },
+                Vec::new(),
+            ));
         }
 
         let mut blocks: Vec<u32> = Vec::new();
@@ -533,7 +549,7 @@ impl FileSystem for Ext2FileSystem {
         }
         data.truncate(file_size);
 
-        Ok(data)
+        Ok((InodeType::File, data))
     }
 
     fn write_file(&self, path: &str, data: &[u8]) -> Result<usize, FSError> {
