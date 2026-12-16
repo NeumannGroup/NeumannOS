@@ -4,10 +4,7 @@ use alloc::{sync::Arc, vec::Vec};
 use spin::mutex::Mutex;
 
 use crate::{
-    arch::{
-        arch::{HHDM_OFFSET, PageTable},
-        x86_64::paging::dealloc_dma_frame,
-    },
+    arch::arch::{HHDM_OFFSET, PageTable},
     boot_log,
     driver::io::{
         pci::{PCIBar, PCIDevice, enable_memory_and_bus_master},
@@ -31,10 +28,14 @@ use crate::{
 };
 
 #[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::paging::{alloc_dma_frame, allocate_contagious_frames, map_mmio};
+use crate::arch::aarch64::paging::{
+    alloc_dma_frame, allocate_contagious_frames, dealloc_dma_frame, map_mmio,
+};
 
 #[cfg(target_arch = "x86_64")]
-use crate::arch::x86_64::paging::{alloc_dma_frame, allocate_contagious_frames, map_mmio};
+use crate::arch::x86_64::paging::{
+    alloc_dma_frame, allocate_contagious_frames, dealloc_dma_frame, map_mmio,
+};
 
 pub mod context;
 pub mod device;
