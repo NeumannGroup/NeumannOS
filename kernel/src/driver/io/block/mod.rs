@@ -10,7 +10,7 @@ use alloc::{
 use crate::{
     driver::io::{
         block::gpt::find_gpt,
-        fs::{FileSystem, ext2::fs::Ext2FileSystem, vfs::VFS_INSTANCE},
+        fs::{DirEnt, FileSystem, ext2::fs::Ext2FileSystem, vfs::VFS_INSTANCE},
     },
     println,
 };
@@ -81,22 +81,41 @@ pub fn initialize_blockdevice(block_device: Arc<dyn BlockDevice>, block_device_n
                 println!("Ext2 Filesystem found");
                 match filesystem.list_directory("/") {
                     Ok(contents) => {
+                        let mut names = Vec::new();
+                        let ptr = contents.as_ptr();
+                        let mut n = 0;
+                        unsafe {
+                            let header = size_of::<DirEnt>();
+                            while n + header <= contents.len() {
+                                let mut dirent = core::mem::zeroed::<DirEnt>();
+                                core::ptr::copy_nonoverlapping(
+                                    ptr.add(n),
+                                    &mut dirent as *mut DirEnt as *mut u8,
+                                    header,
+                                );
+                                let reclen = dirent.d_reclen as usize;
+                                if reclen < header + 1 || n + reclen > contents.len() {
+                                    break;
+                                }
+                                let name_len = reclen - header - 1;
+                                names.push(
+                                    from_utf8(core::slice::from_raw_parts(
+                                        ptr.add(n + header),
+                                        name_len,
+                                    ))
+                                    .unwrap_or("ERROR"),
+                                );
+                                n += reclen;
+                            }
+                        }
+
                         crate::boot_log!(
                             "ext2 / entries={} init={}",
-                            contents.len(),
-                            contents
-                                .iter()
-                                .any(|e| &e.name[..e.name_len as usize] == b"init")
+                            names.len(),
+                            names.iter().any(|name| *name == "init")
                         );
-                        println!("Contents of /: {:?}", {
-                            contents
-                                .iter()
-                                .map(|dir_entry| {
-                                    from_utf8(&dir_entry.name[0..dir_entry.name_len as usize])
-                                        .unwrap_or("ERROR")
-                                })
-                                .collect::<Vec<&str>>()
-                        })
+
+                        println!("Contents of /: {:?}", names);
                     }
                     Err(err) => {
                         crate::boot_log!("! ext2 list / failed: {:?}", err)

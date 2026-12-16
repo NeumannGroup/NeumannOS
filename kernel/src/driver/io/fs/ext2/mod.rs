@@ -4,6 +4,16 @@ use alloc::vec;
 use alloc::{sync::Arc, vec::Vec};
 
 pub mod fs;
+
+pub const DT_UNKNOWN: u8 = 0; // filesystem doesn't support d_type
+pub const DT_FIFO: u8 = 1; // named pipe
+pub const DT_CHR: u8 = 2; // character device
+pub const DT_DIR: u8 = 4; // directory
+pub const DT_BLK: u8 = 6; // block device
+pub const DT_REG: u8 = 8; // regular file
+pub const DT_LNK: u8 = 10; // symbolic link
+pub const DT_SOCK: u8 = 12; // socket
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Ext2InodeType {
     FIFO = 0x1000,

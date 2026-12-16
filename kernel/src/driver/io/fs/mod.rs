@@ -59,10 +59,12 @@ impl Inode {
 }
 
 #[repr(C)]
-#[derive(Debug)]
-pub struct DirEntry {
-    pub name_len: u8,
-    pub name: [u8; 255],
+#[derive(Debug, Clone, Copy)]
+pub struct DirEnt {
+    pub d_ino: u64,
+    pub d_off: i64,
+    pub d_reclen: u16,
+    pub d_type: u8,
 }
 
 #[allow(dead_code)]
@@ -102,7 +104,7 @@ pub fn normalize_path(mut path: String, working_directory: String) -> String {
 pub trait FileSystem {
     fn read_path(&self, path: &str) -> Result<(InodeType, Vec<u8>), FSError>;
     fn write_file(&self, path: &str, data: &[u8]) -> Result<usize, FSError>;
-    fn list_directory(&self, path: &str) -> Result<Vec<DirEntry>, FSError>;
+    fn list_directory(&self, path: &str) -> Result<Vec<u8>, FSError>;
     fn create_directory(&self, path: &str) -> Result<(), FSError>;
     fn stat(&self, path: &str) -> Result<Vec<u8>, FSError>;
     fn exists(&self, path: &str) -> bool;

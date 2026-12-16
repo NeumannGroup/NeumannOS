@@ -215,15 +215,16 @@ fn list_directory(fd: isize, buf: isize, size: isize) -> isize {
                 return -(Errno::EIO as isize);
             };
 
+            let copy_len = (size as usize).min(directory_list.len());
             if copy_to_user(
                 &mut address_space.mapper,
                 buf as *mut u8,
                 directory_list.as_ptr() as *const u8,
-                size as usize,
+                copy_len,
             )
             .is_ok()
             {
-                return size as isize;
+                return copy_len as isize;
             } else {
                 return -(Errno::EIO as isize);
             };

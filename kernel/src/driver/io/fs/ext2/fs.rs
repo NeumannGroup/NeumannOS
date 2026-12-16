@@ -1,20 +1,20 @@
 use crate::config::TIMER_FREQUENCY_HZ;
 use crate::driver::io::fs::InodeType;
-use crate::driver::timer::TIMER;
-use crate::{
-    driver::io::{
-        block::BlockDevice,
-        fs::{
-            DirEntry, FSError, FileSystem,
-            ext2::{
-                BlockGroupDescriptor, Ext2Inode, Ext2InodeType, Ext2Superblock,
-                read_raw_bytes_from_disk, read_u8_from_offset, read_u16_from_offset,
-                read_u32_from_offset, write_raw_bytes_to_disk,
-            },
+use crate::driver::io::fs::ext2::{
+    DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
+};
+use crate::driver::io::{
+    block::BlockDevice,
+    fs::{
+        DirEnt, FSError, FileSystem,
+        ext2::{
+            BlockGroupDescriptor, Ext2Inode, Ext2InodeType, Ext2Superblock,
+            read_raw_bytes_from_disk, read_u8_from_offset, read_u16_from_offset,
+            read_u32_from_offset, write_raw_bytes_to_disk,
         },
     },
-    util::slice_to_array,
 };
+use crate::driver::timer::TIMER;
 use alloc::vec;
 use alloc::{sync::Arc, vec::Vec};
 use core::f64::math::ceil;
@@ -637,14 +637,14 @@ impl FileSystem for Ext2FileSystem {
         }
     }
 
-    fn list_directory(&self, path: &str) -> Result<Vec<DirEntry>, FSError> {
+    fn list_directory(&self, path: &str) -> Result<Vec<u8>, FSError> {
         let (_, final_directory_inode) = self.traverse_filesystem_tree(path)?;
 
         if final_directory_inode.inode_type() != Some(Ext2InodeType::Directory) {
             return Err(FSError::PermissionDenied);
         }
 
-        let mut entries = Vec::<DirEntry>::new();
+        let mut entries = Vec::<u8>::new();
         let mut blocks: Vec<u32> = Vec::new();
 
         for &block in &final_directory_inode.i_block[..12] {
@@ -678,16 +678,37 @@ impl FileSystem for Ext2FileSystem {
                     .ok_or(FSError::IOError)?;
                 let name_len = read_u8_from_offset(block_data.as_slice(), &mut offset)
                     .ok_or(FSError::IOError)?;
-                let _file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
+                let file_type = read_u8_from_offset(block_data.as_slice(), &mut offset)
                     .ok_or(FSError::IOError)?;
 
                 if inode != 0 {
                     let name_bytes = &block_data[offset..offset + name_len as usize];
 
-                    entries.push(DirEntry {
-                        name_len,
-                        name: slice_to_array::<255>(name_bytes).map_err(|_| FSError::IOError)?,
-                    });
+                    let dirent_bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            &DirEnt {
+                                d_ino: inode as u64,
+                                d_reclen: size_of::<DirEnt>() as u16 + name_bytes.len() as u16 + 1,
+                                d_off: size_of::<DirEnt>() as i64 + name_bytes.len() as i64 + 1,
+                                d_type: match file_type {
+                                    0 => DT_UNKNOWN,
+                                    1 => DT_REG,
+                                    2 => DT_DIR,
+                                    3 => DT_CHR,
+                                    4 => DT_BLK,
+                                    5 => DT_FIFO,
+                                    6 => DT_SOCK,
+                                    7 => DT_LNK,
+                                    _ => DT_UNKNOWN,
+                                },
+                            } as *const DirEnt as *const u8,
+                            size_of::<DirEnt>(),
+                        )
+                    };
+
+                    entries.extend_from_slice(dirent_bytes);
+                    entries.extend_from_slice(name_bytes);
+                    entries.push(0);
                 }
 
                 if rec_len == 0 {

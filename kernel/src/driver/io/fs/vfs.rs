@@ -1,7 +1,6 @@
 use crate::{
     arch::linux::types::{Errno, OpenFlags},
     driver::io::fs::{
-        DirEntry,
         FSError::{IOError, InvalidPath, NotFound, PermissionDenied},
         FileSystem, Inode,
     },
@@ -78,7 +77,7 @@ impl VFS {
         return None;
     }
 
-    fn list_directory(&mut self, fd: i64) -> Result<Vec<DirEntry>, Errno> {
+    fn list_directory(&mut self, fd: i64) -> Result<Vec<u8>, Errno> {
         let Some(file) = self.inodes.iter_mut().find(|inode| inode.fd == fd) else {
             return Err(Errno::EINVAL);
         };
@@ -300,7 +299,7 @@ pub fn vfs_lseek(fd: i64, offset: i64, whence: i32) -> Result<i64, Errno> {
 }
 
 #[unsafe(no_mangle)]
-pub fn vfs_list_directory(fd: i64) -> Result<Vec<DirEntry>, Errno> {
+pub fn vfs_list_directory(fd: i64) -> Result<Vec<u8>, Errno> {
     #[allow(static_mut_refs)]
     unsafe {
         VFS_INSTANCE.as_mut().unwrap().list_directory(fd)
