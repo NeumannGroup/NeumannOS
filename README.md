@@ -2,7 +2,8 @@
 XunilOS is an OS made from scratch in Rust.
 The repo is based on the limine-rust-template.
 
-It supports aarch64 inside QEMU, and x86_64 even on bare machines!
+## Disclaimer
+**There is no ISO**, since the kernel does not support it. Currently **only works in VMs**, even on x86_64. To boot it, the simplest way is to use `build_and_run.sh`, which builds the .img file needed and runs it with the appropriate command, if you have QEMU, Rust and other utilities installed. (or you can make a VM yourself and **put the .img file as a raw disk**) This is tested and does work. On real hardware, it was tested with Framework16, and crashes with an XHCI BOT error, unable to read the init ELF from USB.
 
 # Features
 
