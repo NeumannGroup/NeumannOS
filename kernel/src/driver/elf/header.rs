@@ -107,7 +107,14 @@ pub const AT_BASE: u64 = 7;
 pub const AT_FLAGS: u64 = 8;
 pub const AT_ENTRY: u64 = 9;
 pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
 pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_HWCAP: u64 = 16;
+pub const AT_CLKTCK: u64 = 17;
+pub const AT_SECURE: u64 = 23;
+pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
 pub const AT_NULL: u64 = 0;
 
 // Dynamic structure types

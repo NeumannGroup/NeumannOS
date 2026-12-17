@@ -33,6 +33,30 @@ use crate::{
 
 const PAGE_SIZE: u64 = 4096;
 
+pub struct LoadedElf {
+    pub entry: *const u8,
+    pub heap_base: u64,
+    pub phdr_vaddr: u64,
+    pub phentsize: u64,
+    pub phnum: u64,
+}
+
+fn phdr_vaddr_in_memory(
+    program_headers: &[*const Elf64Phdr],
+    e_phoff: u64,
+    load_bias: u64,
+) -> u64 {
+    for &program_header in program_headers {
+        let p_offset = unsafe { (*program_header).p_offset };
+        let p_filesz = unsafe { (*program_header).p_filesz };
+        if e_phoff >= p_offset && e_phoff < p_offset + p_filesz {
+            let p_vaddr = unsafe { (*program_header).p_vaddr };
+            return p_vaddr + (e_phoff - p_offset) + load_bias;
+        }
+    }
+    0
+}
+
 pub unsafe fn elf_pheader(hdr: *const Elf64Ehdr) -> *const Elf64Phdr {
     unsafe { (hdr as *const u8).add((*hdr).e_phoff as usize) as *const Elf64Phdr }
 }
@@ -52,7 +76,7 @@ pub unsafe fn load_program(
     hdr: *const Elf64Ehdr,
     elf_bytes: &[u8],
     pie: bool,
-) -> Option<(*const u8, u64)> {
+) -> Option<LoadedElf> {
     let phdr = unsafe { elf_pheader(hdr) };
     let phnum = unsafe { (*hdr).e_phnum };
     let mut program_headers: Vec<*const Elf64Phdr> = Vec::new();
@@ -70,7 +94,7 @@ pub unsafe fn load_program(
     }
 
     if !pie {
-        for program_header in program_headers {
+        for &program_header in &program_headers {
             load_segment_to_memory(mapper, program_header, elf_bytes, 0);
         }
 
@@ -84,10 +108,17 @@ pub unsafe fn load_program(
             }
         }
 
-        return Some((
-            unsafe { (*hdr).e_entry as *const u8 },
-            align_up(highest_seg as u64, 4096),
-        ));
+        return Some(LoadedElf {
+            entry: unsafe { (*hdr).e_entry as *const u8 },
+            heap_base: align_up(highest_seg as u64, 4096),
+            phdr_vaddr: phdr_vaddr_in_memory(
+                &program_headers,
+                unsafe { (*hdr).e_phoff },
+                0,
+            ),
+            phentsize: unsafe { (*hdr).e_phentsize } as u64,
+            phnum: unsafe { (*hdr).e_phnum } as u64,
+        });
     } else {
         let base_address = 0x0000_0100_0000;
         let min_vaddr = align_down(
@@ -111,7 +142,7 @@ pub unsafe fn load_program(
             }
         }
 
-        for program_header in program_headers {
+        for &program_header in &program_headers {
             load_segment_to_memory(mapper, program_header, elf_bytes, load_bias);
         }
 
@@ -131,10 +162,17 @@ pub unsafe fn load_program(
         )
         .ok()?;
 
-        return Some((
-            unsafe { ((*hdr).e_entry + load_bias) as *const u8 },
-            align_up(highest_seg as u64, 4096),
-        ));
+        return Some(LoadedElf {
+            entry: unsafe { ((*hdr).e_entry + load_bias) as *const u8 },
+            heap_base: align_up(highest_seg as u64, 4096),
+            phdr_vaddr: phdr_vaddr_in_memory(
+                &program_headers,
+                unsafe { (*hdr).e_phoff },
+                load_bias,
+            ),
+            phentsize: unsafe { (*hdr).e_phentsize } as u64,
+            phnum: unsafe { (*hdr).e_phnum } as u64,
+        });
     }
 }
 
