@@ -98,7 +98,7 @@ jobs:
           RELEASE_ID=$(curl -sf -X POST \
             -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
             "$API/repos/$REPO/releases" \
-            -d "{\"tag_name\":\"latest\",\"name\":\"Latest Release\",\"draft\":false,\"prerelease\":false,\"body\":\"Automated build for commit ${{ github.sha }}\n\n## Downloads\n- Aarch64: \`XunilOS-aarch64.img\`\n- x86_64: \`XunilOS-x86_64.img\`\"}" \
+            -d "{\"tag_name\":\"latest\",\"name\":\"Latest Release\",\"draft\":false,\"prerelease\":false,\"body\":\"Automated build for commit ${{ github.sha }}\n\n## Downloads\n- Aarch64: \`XunilOS-aarch64.img\`\n- x86_64: \`XunilOS-x86_64.img\`\n\n## Disclaimer\n**There is no ISO**, since the kernel does not support the iso9660 FS. Currently **only works in VMs**, even on x86_64. To boot it, the simplest way is to use build_and_run.sh, which builds the .img file needed and runs it with the appropriate command, if you have QEMU, Rust and other utilities installed (or put the .img file as a raw disk in a VM). This is tested and does work. On real hardware, atleast with a Framework 16, it crashes with an XHCI BOT error, unable to read the init ELF from USB.\"}" \
             | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 
           for FILE in downloads/aarch64/XunilOS-aarch64.img \

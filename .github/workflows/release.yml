@@ -90,6 +90,9 @@ jobs:
           name: Commit ${{ github.sha }}
           body: |
             Automated release for commit [${{ github.sha }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
+
+            ## Disclaimer
+            **There is no ISO**, since the kernel does not support the iso9660 FS. Currently **only works in VMs**, even on x86_64. To boot it, the simplest way is to use `build_and_run.sh`, which builds the .img file needed and runs it with the appropriate command, if you have QEMU, Rust and other utilities installed (or put the .img file as a raw disk in a VM). This is tested and does work. On real hardware, atleast with a Framework 16, it crashes with an XHCI BOT error, unable to read the init ELF from USB.
           files: |
             XunilOS-x86_64.img
             XunilOS-aarch64.img
