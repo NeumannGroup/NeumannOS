@@ -194,9 +194,19 @@ impl Ext2FileSystem {
         &self,
         block: u32,
         depth: u32,
+        max_blocks: usize,
         out: &mut Vec<u32>,
     ) -> Result<(), FSError> {
+        if out.len() >= max_blocks {
+            return Ok(());
+        }
+
+        let entries_per_block = (self.block_size / 4) as usize;
+
         if block == 0 {
+            let per_entry = entries_per_block.pow(depth - 1);
+            let count = core::cmp::min(per_entry, max_blocks - out.len());
+            out.resize(out.len() + count, 0);
             return Ok(());
         }
 
@@ -210,15 +220,15 @@ impl Ext2FileSystem {
         })?;
 
         for chunk in block_data.chunks_exact(4) {
-            let child = u32::from_le_bytes(chunk.try_into().map_err(|_| FSError::IOError)?);
-            if child == 0 {
-                continue;
+            if out.len() >= max_blocks {
+                break;
             }
+            let child = u32::from_le_bytes(chunk.try_into().map_err(|_| FSError::IOError)?);
 
             if depth == 1 {
                 out.push(child);
             } else {
-                self.collect_indirect_blocks(child, depth - 1, out)?;
+                self.collect_indirect_blocks(child, depth - 1, max_blocks, out)?;
             }
         }
 
@@ -308,21 +318,24 @@ impl Ext2FileSystem {
                 Ext2InodeType::Directory => {
                     let mut dir_found = false;
 
-                    let mut blocks: Vec<u32> = Vec::new();
+                    let max_blocks = (inode.i_size as usize)
+                        .div_ceil(self.block_size as usize);
+                    let mut blocks: Vec<u32> = Vec::with_capacity(max_blocks);
 
                     for &block in &inode.i_block[..12] {
-                        if block != 0 {
-                            blocks.push(block);
+                        if blocks.len() >= max_blocks {
+                            break;
                         }
+                        blocks.push(block);
                     }
 
-                    self.collect_indirect_blocks(inode.i_block[12], 1, &mut blocks)?;
-                    self.collect_indirect_blocks(inode.i_block[13], 2, &mut blocks)?;
-                    self.collect_indirect_blocks(inode.i_block[14], 3, &mut blocks)?;
+                    self.collect_indirect_blocks(inode.i_block[12], 1, max_blocks, &mut blocks)?;
+                    self.collect_indirect_blocks(inode.i_block[13], 2, max_blocks, &mut blocks)?;
+                    self.collect_indirect_blocks(inode.i_block[14], 3, max_blocks, &mut blocks)?;
 
                     for block in blocks {
                         if block == 0 {
-                            break;
+                            continue;
                         }
 
                         let block_data = match self.get_block(block) {
@@ -509,24 +522,31 @@ impl FileSystem for Ext2FileSystem {
             ));
         }
 
-        let mut blocks: Vec<u32> = Vec::new();
+        let file_size = inode.i_size as usize;
+        let max_blocks = (file_size + self.block_size as usize - 1) / self.block_size as usize;
+        let mut blocks: Vec<u32> = Vec::with_capacity(max_blocks);
 
         for &block in &inode.i_block[..12] {
-            if block != 0 {
-                blocks.push(block);
+            if blocks.len() >= max_blocks {
+                break;
             }
+            blocks.push(block);
         }
 
-        self.collect_indirect_blocks(inode.i_block[12], 1, &mut blocks)?;
-        self.collect_indirect_blocks(inode.i_block[13], 2, &mut blocks)?;
-        self.collect_indirect_blocks(inode.i_block[14], 3, &mut blocks)?;
+        self.collect_indirect_blocks(inode.i_block[12], 1, max_blocks, &mut blocks)?;
+        self.collect_indirect_blocks(inode.i_block[13], 2, max_blocks, &mut blocks)?;
+        self.collect_indirect_blocks(inode.i_block[14], 3, max_blocks, &mut blocks)?;
 
-        let file_size = inode.i_size as usize;
         let mut data = Vec::<u8>::with_capacity(file_size);
 
         for block in blocks {
             if data.len() >= file_size {
                 break;
+            }
+
+            if block == 0 {
+                data.extend_from_slice(&self.zeroed_block);
+                continue;
             }
 
             let block_data = match self.get_block(block) {
@@ -645,21 +665,24 @@ impl FileSystem for Ext2FileSystem {
         }
 
         let mut entries = Vec::<u8>::new();
-        let mut blocks: Vec<u32> = Vec::new();
+        let max_blocks = (final_directory_inode.i_size as usize)
+            .div_ceil(self.block_size as usize);
+        let mut blocks: Vec<u32> = Vec::with_capacity(max_blocks);
 
         for &block in &final_directory_inode.i_block[..12] {
-            if block != 0 {
-                blocks.push(block);
+            if blocks.len() >= max_blocks {
+                break;
             }
+            blocks.push(block);
         }
 
-        self.collect_indirect_blocks(final_directory_inode.i_block[12], 1, &mut blocks)?;
-        self.collect_indirect_blocks(final_directory_inode.i_block[13], 2, &mut blocks)?;
-        self.collect_indirect_blocks(final_directory_inode.i_block[14], 3, &mut blocks)?;
+        self.collect_indirect_blocks(final_directory_inode.i_block[12], 1, max_blocks, &mut blocks)?;
+        self.collect_indirect_blocks(final_directory_inode.i_block[13], 2, max_blocks, &mut blocks)?;
+        self.collect_indirect_blocks(final_directory_inode.i_block[14], 3, max_blocks, &mut blocks)?;
 
         for block in blocks {
             if block == 0 {
-                break;
+                continue;
             }
 
             let block_data = match self.get_block(block) {
