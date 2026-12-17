@@ -69,6 +69,7 @@ pub const LINUX_GETDENTS64: usize = 217;
 pub const LINUX_CLOCK_GETTIME: usize = 228;
 pub const LINUX_EXIT_GROUP: usize = 231;
 pub const LINUX_OPENAT: usize = 295;
+pub const LINUX_GETRANDOM: usize = 318;
 
 // XunilOS-native syscalls (560 offset = 120 (x) + 117 (u) + 110 (n) + 105 (i) + 106 (l))
 pub const XUNIL_EXECVE: usize = 560 + 59;
@@ -968,6 +969,38 @@ pub fn writev(fd: isize, iovec_ptr: isize, iovcnt: isize) -> isize {
     }
 }
 
+pub fn getrandom(buf: isize, len: isize, flags: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+
+    if pid == 0 {
+        return 0;
+    }
+
+    let elapsed = TIMER.now().elapsed();
+
+    SCHEDULER
+        .with_process(pid, |process| -> isize {
+            if let Some(address_space) = process.address_space.as_mut() {
+                let vec = Vec::from_fn(len as usize, |n| ((elapsed as usize + n) % 255) as u8);
+                if copy_to_user(
+                    &mut address_space.mapper,
+                    buf as *mut u8,
+                    vec.as_ptr(),
+                    size_of::<Timeval>(),
+                )
+                .is_err()
+                {
+                    return -(Errno::EIO as isize);
+                };
+
+                0
+            } else {
+                return -(Errno::EIO as isize);
+            }
+        })
+        .unwrap_or(-(Errno::EIO as isize))
+}
+
 #[allow(unused_variables)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_dispatch(
@@ -1027,6 +1060,7 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_UNLINK => -(Errno::ENOSYS as isize),
         LINUX_GETDENTS64 => list_directory(arg0, arg1, arg2),
         LINUX_CLOCK_GETTIME => clock_gettime(arg0, arg1),
+        LINUX_GETRANDOM => getrandom(arg0, arg1, arg2),
 
         // xunil syscalls
         XUNIL_SLEEP => sleep(arg0),
