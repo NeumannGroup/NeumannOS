@@ -386,7 +386,7 @@ pub fn run_elf(
                 spsr_el1: 0,
                 esr_el1: 0,
                 far_el1: 0,
-                sp_el0: current_addr,
+                sp_el0: current_addr as u64,
                 sp_el1: process.kernel_stack_top,
                 _pad1: 0,
             });
