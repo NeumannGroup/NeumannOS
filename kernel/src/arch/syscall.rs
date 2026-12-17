@@ -969,7 +969,7 @@ pub fn writev(fd: isize, iovec_ptr: isize, iovcnt: isize) -> isize {
     }
 }
 
-pub fn getrandom(buf: isize, len: isize, flags: isize) -> isize {
+pub fn getrandom(buf: isize, len: isize, _flags: isize) -> isize {
     let pid = current_pid().unwrap_or(0);
 
     if pid == 0 {
@@ -986,14 +986,14 @@ pub fn getrandom(buf: isize, len: isize, flags: isize) -> isize {
                     &mut address_space.mapper,
                     buf as *mut u8,
                     vec.as_ptr(),
-                    size_of::<Timeval>(),
+                    len as usize,
                 )
                 .is_err()
                 {
                     return -(Errno::EIO as isize);
                 };
 
-                0
+                len
             } else {
                 return -(Errno::EIO as isize);
             }
