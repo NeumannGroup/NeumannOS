@@ -109,15 +109,17 @@ impl VirtioBlockDevice {
         if !write {
             let mut copied = 0;
 
-            for (phys, virt) in &frames {
+            for (_, virt) in &frames {
                 let n = core::cmp::min(4096, total - copied);
                 unsafe {
                     core::ptr::copy_nonoverlapping(*virt, data.as_mut_ptr().add(copied), n);
                 }
                 copied += n;
-
-                dealloc_dma_frame(*phys); // do not the memory leak
             }
+        }
+
+        for (phys, _) in &frames {
+            dealloc_dma_frame(*phys); // do not the memory leak
         }
 
         queue.free_chain(head);
@@ -141,12 +143,8 @@ impl BlockDevice for VirtioBlockDevice {
         )
     }
     fn write_sectors(&self, sector: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
-        self.request(
-            VIRTIO_BLK_T_OUT,
-            sector,
-            &mut buffer[..count as usize * 512].to_vec(),
-            false,
-        )
+        let mut data = buffer[..count as usize * 512].to_vec();
+        self.request(VIRTIO_BLK_T_OUT, sector, &mut data, true)
     }
     fn sector_size(&self) -> u32 {
         self.sector_size
