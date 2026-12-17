@@ -22,6 +22,7 @@ use crate::{
                 normalize_path,
                 vfs::{vfs_close, vfs_list_directory, vfs_lseek, vfs_open, vfs_read, vfs_write},
             },
+            get_random_value,
             input::InputEvent,
         },
         ipc::{Permissions, create_port, manage_port, read_port, write_port},
@@ -54,6 +55,7 @@ pub const LINUX_LSEEK: usize = 8;
 pub const LINUX_MMAP: usize = 9;
 pub const LINUX_MUNMAP: usize = 11;
 pub const LINUX_BRK: usize = 12;
+pub const LINUX_IOCTL: usize = 16;
 pub const LINUX_WRITEV: usize = 20;
 pub const LINUX_GETPID: usize = 39;
 pub const LINUX_FORK: usize = 57;
@@ -68,6 +70,7 @@ pub const LINUX_UNLINK: usize = 87;
 pub const LINUX_GETDENTS64: usize = 217;
 pub const LINUX_CLOCK_GETTIME: usize = 228;
 pub const LINUX_EXIT_GROUP: usize = 231;
+pub const LINUX_SET_ROBUST_LIST: usize = 273;
 pub const LINUX_OPENAT: usize = 295;
 pub const LINUX_GETRANDOM: usize = 318;
 
@@ -388,7 +391,7 @@ pub unsafe fn brk(new: isize) -> isize {
     let ret = unsafe { sbrk(new - heap_end as isize) };
 
     if ret < 0 {
-        return ret;
+        return heap_end as isize;
     }
 
     new
@@ -921,49 +924,47 @@ pub fn writev(fd: isize, iovec_ptr: isize, iovcnt: isize) -> isize {
         return 0;
     }
 
-    let mut copied = 0;
-
-    match SCHEDULER.with_process(pid, |process| {
+    match SCHEDULER.with_process(pid, |process| -> Result<Vec<IoVec>, Errno> {
         let Some(address_space) = process.address_space.as_mut() else {
-            return -(Errno::EIO as isize);
+            return Err(Errno::EIO);
         };
 
-        for n in 0..iovcnt as usize {
-            let iovec = unsafe { *((iovec_ptr as *const IoVec).add(n as usize)) };
+        let mut iovecs = vec![IoVec { iov: 0, iov_len: 0 }; iovcnt as usize];
+        if copy_from_user(
+            &mut address_space.mapper,
+            iovecs.as_mut_ptr() as *mut u8,
+            iovec_ptr as *const u8,
+            size_of::<IoVec>() * iovcnt as usize,
+        )
+        .is_err()
+        {
+            return Err(Errno::EFAULT);
+        };
 
-            if iovec.iov_len > 16384 {
-                continue;
-            }
-
-            let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; iovec.iov_len as usize];
-
-            if copy_from_user(
-                &mut address_space.mapper,
-                buf.as_mut_ptr(),
-                iovec.iov as *const u8,
-                iovec.iov_len as usize,
-            )
-            .is_err()
-            {
-                return -(Errno::EFAULT as isize);
-            }
-
-            let ret = write(fd, iovec.iov as isize, iovec.iov_len as isize);
-
-            if ret > 0 {
-                copied += iovec.iov_len;
-            }
-        }
-
-        0
+        Ok(iovecs)
     }) {
-        Some(ret) => {
-            if ret == 0 {
+        Some(ret) => match ret {
+            Ok(iovecs) => {
+                let mut copied = 0;
+
+                for iovec in iovecs {
+                    if iovec.iov_len > 16384 {
+                        continue;
+                    }
+
+                    let ret = write(fd, iovec.iov as isize, iovec.iov_len as isize);
+
+                    if ret > 0 {
+                        copied += iovec.iov_len;
+                    }
+                }
+
                 return copied as isize;
-            } else {
-                return ret;
             }
-        }
+            Err(errno) => {
+                return -(errno as isize);
+            }
+        },
 
         None => -(Errno::EIO as isize),
     }
@@ -976,12 +977,10 @@ pub fn getrandom(buf: isize, len: isize, _flags: isize) -> isize {
         return 0;
     }
 
-    let elapsed = TIMER.now().elapsed();
-
     SCHEDULER
         .with_process(pid, |process| -> isize {
             if let Some(address_space) = process.address_space.as_mut() {
-                let vec = Vec::from_fn(len as usize, |n| ((elapsed as usize + n) % 255) as u8);
+                let vec = Vec::from_fn(len as usize, |n| get_random_value(n as u64, 256) as u8);
                 if copy_to_user(
                     &mut address_space.mapper,
                     buf as *mut u8,
@@ -1061,6 +1060,8 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_GETDENTS64 => list_directory(arg0, arg1, arg2),
         LINUX_CLOCK_GETTIME => clock_gettime(arg0, arg1),
         LINUX_GETRANDOM => getrandom(arg0, arg1, arg2),
+        LINUX_IOCTL => -(Errno::ENOTTY as isize), // TODO: this is a workaround until implemented
+        LINUX_SET_ROBUST_LIST => 0,               // TODO: this is a workaround until implemented
 
         // xunil syscalls
         XUNIL_SLEEP => sleep(arg0),
