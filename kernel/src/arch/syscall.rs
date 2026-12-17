@@ -1021,7 +1021,7 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_STAT => -(Errno::ENOSYS as isize),
         LINUX_WRITEV => writev(arg0, arg1, arg2),
         LINUX_LSEEK => match vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) {
-            Ok(_) => 0,
+            Ok(pos) => pos as isize,
             Err(errno) => -(errno as isize),
         },
         LINUX_MMAP => -(Errno::ENOSYS as isize),
