@@ -51,6 +51,13 @@ pub enum Errno {
     ENOTRECOVERABLE = 131,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoVec {
+    pub iov: u64,
+    pub iov_len: u64,
+}
+
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct OpenFlags: u32 {

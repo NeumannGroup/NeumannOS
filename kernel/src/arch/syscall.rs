@@ -12,7 +12,7 @@ use x86_64::{
 };
 
 use crate::{
-    arch::linux::types::{Errno, OpenFlags, Timeval},
+    arch::linux::types::{Errno, IoVec, OpenFlags, Timeval},
     config::TIMER_FREQUENCY_HZ,
     driver::{
         elf::loader::run_elf,
@@ -265,38 +265,6 @@ fn open(path: isize, flags: isize) -> isize {
         .unwrap_or(-(Errno::EIO as isize))
 }
 
-fn write_fd(fd: isize, user_buf: isize, count: isize) -> isize {
-    let pid = current_pid().unwrap_or(0);
-    if pid == 0 {
-        return -(Errno::EIO as isize);
-    }
-
-    SCHEDULER
-        .with_process(pid, |process| {
-            let Some(address_space) = process.address_space.as_mut() else {
-                return -(Errno::EIO as isize);
-            };
-
-            let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; count as usize];
-            if copy_from_user(
-                &mut address_space.mapper,
-                buf.as_mut_ptr(),
-                user_buf as *const u8,
-                count as usize,
-            )
-            .is_err()
-            {
-                return -(Errno::EFAULT as isize);
-            }
-
-            match vfs_write(buf.as_ptr(), count as usize, fd as i64) {
-                Ok(len) => len as isize,
-                Err(errno) => -(errno as isize),
-            }
-        })
-        .unwrap_or(-(Errno::EIO as isize))
-}
-
 fn close(fd: isize) -> isize {
     match vfs_close(fd as i64) {
         Ok(_) => 0,
@@ -404,6 +372,20 @@ pub unsafe fn sbrk(increment: isize) -> isize {
             return old as isize;
         })
         .unwrap_or(-(Errno::EIO as isize));
+}
+
+pub unsafe fn brk(new: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+
+    if pid == 0 {
+        return -(Errno::EIO as isize);
+    }
+
+    let Some(heap_end) = SCHEDULER.with_process(pid as u64, |process| process.heap_end) else {
+        return -(Errno::EIO as isize);
+    };
+
+    unsafe { sbrk(new - heap_end as isize) }
 }
 
 fn exec(arg0: isize) -> isize {
@@ -878,6 +860,109 @@ fn clock_gettime(_clock_id: isize, buf: isize) -> isize {
         .unwrap_or(-(Errno::EIO as isize))
 }
 
+pub fn write(fd: isize, user_buf: isize, len: isize) -> isize {
+    if fd == 1 {
+        let bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(user_buf as *const u8, len as usize) };
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            print!("{}", s);
+        } else {
+            for byte in bytes {
+                if *byte == b'\0' {
+                    continue;
+                }
+                print!("{}", *byte as char);
+            }
+        }
+        return len;
+    } else {
+        let pid = current_pid().unwrap_or(0);
+        if pid == 0 {
+            return -(Errno::EIO as isize);
+        }
+
+        SCHEDULER
+            .with_process(pid, |process| {
+                let Some(address_space) = process.address_space.as_mut() else {
+                    return -(Errno::EIO as isize);
+                };
+
+                let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; len as usize];
+                if copy_from_user(
+                    &mut address_space.mapper,
+                    buf.as_mut_ptr(),
+                    user_buf as *const u8,
+                    len as usize,
+                )
+                .is_err()
+                {
+                    return -(Errno::EFAULT as isize);
+                }
+
+                match vfs_write(buf.as_ptr(), len as usize, fd as i64) {
+                    Ok(len) => len as isize,
+                    Err(errno) => -(errno as isize),
+                }
+            })
+            .unwrap_or(-(Errno::EIO as isize))
+    }
+}
+
+pub fn writev(fd: isize, iovec_ptr: isize, iovcnt: isize) -> isize {
+    let pid = current_pid().unwrap_or(0);
+
+    if pid == 0 {
+        return 0;
+    }
+
+    let mut copied = 0;
+
+    match SCHEDULER.with_process(pid, |process| {
+        let Some(address_space) = process.address_space.as_mut() else {
+            return -(Errno::EIO as isize);
+        };
+
+        for n in 0..iovcnt as usize {
+            let iovec = unsafe { *((iovec_ptr as *const IoVec).add(n as usize)) };
+
+            if iovec.iov_len > 16384 {
+                continue;
+            }
+
+            let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; iovec.iov_len as usize];
+
+            if copy_from_user(
+                &mut address_space.mapper,
+                buf.as_mut_ptr(),
+                iovec.iov as *const u8,
+                iovec.iov_len as usize,
+            )
+            .is_err()
+            {
+                return -(Errno::EFAULT as isize);
+            }
+
+            let ret = write(fd, iovec.iov as isize, iovec.iov_len as isize);
+
+            if ret > 0 {
+                copied += iovec.iov_len;
+            }
+        }
+
+        0
+    }) {
+        Some(ret) => {
+            if ret == 0 {
+                return copied as isize;
+            } else {
+                return ret;
+            }
+        }
+
+        None => -(Errno::EIO as isize),
+    }
+}
+
 #[allow(unused_variables)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_dispatch(
@@ -892,30 +977,12 @@ pub unsafe extern "C" fn syscall_dispatch(
     match num {
         // Linux syscalls
         LINUX_READ => read(arg0, arg1, arg2) as isize,
-        LINUX_WRITE => {
-            if arg0 == 1 {
-                let buf_ptr = arg1 as *const u8;
-                let len = arg2 as usize;
-                let bytes: &[u8] = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
-                if let Ok(s) = core::str::from_utf8(bytes) {
-                    print!("{}", s);
-                } else {
-                    for byte in bytes {
-                        if *byte == b'\0' {
-                            continue;
-                        }
-                        print!("{}", *byte as char);
-                    }
-                }
-                return len as isize;
-            } else {
-                return write_fd(arg0, arg1, arg2);
-            }
-        }
+        LINUX_WRITE => write(arg0, arg1, arg2),
         LINUX_OPEN => open(arg0, arg1),
         LINUX_OPENAT => open(arg1, arg2), // ignore dirfd, unsupported
         LINUX_CLOSE => close(arg0),
         LINUX_STAT => -(Errno::ENOSYS as isize),
+        LINUX_WRITEV => writev(arg0, arg1, arg2),
         LINUX_LSEEK => match vfs_lseek(arg0 as i64, arg1 as i64, arg2 as i32) {
             Ok(_) => 0,
             Err(errno) => -(errno as isize),
@@ -923,6 +990,7 @@ pub unsafe extern "C" fn syscall_dispatch(
         LINUX_MMAP => -(Errno::ENOSYS as isize),
         LINUX_MUNMAP => -(Errno::ENOSYS as isize),
         LINUX_SBRK => unsafe { sbrk(arg0) },
+        LINUX_BRK => unsafe { brk(arg0) },
         LINUX_GETPID => {
             let pid = current_pid().unwrap_or(0);
 
