@@ -209,7 +209,7 @@ impl AArchPageTable {
             .expect("Could not allocate frame for page table");
 
         unsafe {
-            core::ptr::write_bytes(phys_to_virt(root_phys), 0, 4096);
+            core::ptr::write_bytes(phys_to_virt(root_phys) as *mut u8, 0, 4096);
         }
 
         AArchPageTable { root_phys }
@@ -230,7 +230,7 @@ impl AArchPageTable {
         } else {
             let child = alloc_frame().expect("Could not allocate frame when creating page table");
             unsafe {
-                core::ptr::write_bytes(phys_to_virt(child), 0, 4096);
+                core::ptr::write_bytes(phys_to_virt(child) as *mut u8, 0, 4096);
                 entry_ptr.write_volatile(child | VALID | TABLE);
             }
             return child;
