@@ -132,17 +132,17 @@ impl Framebuffer {
         let hhdm_offset = HHDM_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
         let buf_len = self.pitch * self.height;
         let byte_len = buf_len * core::mem::size_of::<u32>();
-        let pixel_frames = (byte_len + 4095) / 4096;
+        let pixel_frames = ((byte_len + 4095) / 4096) as u64;
 
         let mut fa = safe_lock(|| FRAME_ALLOCATOR.lock());
 
         let struct_phys: u64 = fa.allocate_frame().expect("framebuffer struct frame");
         let struct_virt = (struct_phys + hhdm_offset) as *mut UserFrameBuffer;
 
-        let buf_phys: u64 = fa.allocate_frame().expect("framebuffer pixel frame 0");
-        for _ in 1..pixel_frames {
-            fa.allocate_frame().expect("framebuffer pixel frame");
-        }
+        let buf_phys: u64 = unsafe {
+            fa.allocate_contagious_frames(pixel_frames)
+                .expect("framebuffer pixel frames")
+        };
         let buf_virt_kernel = (buf_phys + hhdm_offset) as *mut u32;
         drop(fa);
 
