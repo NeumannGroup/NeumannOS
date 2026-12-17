@@ -53,8 +53,7 @@ pub const LINUX_STAT: usize = 4;
 pub const LINUX_LSEEK: usize = 8;
 pub const LINUX_MMAP: usize = 9;
 pub const LINUX_MUNMAP: usize = 11;
-pub const LINUX_SBRK: usize = 12;
-pub const LINUX_BRK: usize = 13;
+pub const LINUX_BRK: usize = 12;
 pub const LINUX_WRITEV: usize = 20;
 pub const LINUX_GETPID: usize = 39;
 pub const LINUX_FORK: usize = 57;
@@ -385,7 +384,13 @@ pub unsafe fn brk(new: isize) -> isize {
         return -(Errno::EIO as isize);
     };
 
-    unsafe { sbrk(new - heap_end as isize) }
+    let ret = unsafe { sbrk(new - heap_end as isize) };
+
+    if ret < 0 {
+        return ret;
+    }
+
+    new
 }
 
 fn exec(arg0: isize) -> isize {
@@ -989,7 +994,6 @@ pub unsafe extern "C" fn syscall_dispatch(
         },
         LINUX_MMAP => -(Errno::ENOSYS as isize),
         LINUX_MUNMAP => -(Errno::ENOSYS as isize),
-        LINUX_SBRK => unsafe { sbrk(arg0) },
         LINUX_BRK => unsafe { brk(arg0) },
         LINUX_GETPID => {
             let pid = current_pid().unwrap_or(0);
