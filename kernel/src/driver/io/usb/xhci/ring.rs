@@ -5,6 +5,7 @@ use crate::{
         regs::XHCIRegs,
         trb::{TRB, TRB_CYCLE, link_trb},
     },
+    util::wait_until,
 };
 
 #[derive(Clone, Copy)]
@@ -126,11 +127,16 @@ impl Ring {
     }
 }
 
-pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, func: F) -> bool {
+pub fn wait_for_transfer_event(ring: &mut Ring, regs: &XHCIRegs) -> Option<u32> {
     let mut i = 0;
-    loop {
-        if i >= 10_000_000 {
-            break;
+    let mf = || regs.read32(regs.rtsoff as u64) & 0x3FFF;
+    for _ in 0..100 {
+        let start = mf();
+
+        // wait for one MF increment
+        if !wait_until(|| (mf().wrapping_sub(start) & 0x3FFF) >= 1, 10_000_000) {
+            boot_log!("Port {}: MF stalled", i);
+            return None;
         }
 
         #[allow(unused_variables)]
@@ -143,9 +149,10 @@ pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, 
                     slot_id,
                     ep_index,
                 } => match completion_code {
-                    code if code == CompletionCode::Success as u8 => {
-                        func(slot_id);
-                        return true;
+                    code if code == CompletionCode::Success as u8
+                        || code == CompletionCode::ShortPacket as u8 =>
+                    {
+                        return Some(residue);
                     }
                     _ => {
                         boot_log!(
@@ -155,7 +162,7 @@ pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, 
                             ep_index,
                             residue
                         );
-                        return false;
+                        return None;
                     }
                 },
                 _ => continue,
@@ -166,5 +173,5 @@ pub fn wait_for_transfer_event<F: FnOnce(u8)>(ring: &mut Ring, regs: &XHCIRegs, 
     }
 
     boot_log!("! xHCI transfer event timeout");
-    return false;
+    return None;
 }

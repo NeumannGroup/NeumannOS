@@ -354,7 +354,7 @@ impl XHCIController {
 
         self.regs.ring_doorbell(slot_id, 1);
 
-        if wait_for_transfer_event(&mut event_ring, &self.regs, |_| {}) {
+        if wait_for_transfer_event(&mut event_ring, &self.regs) == Some(0) {
             return Some(buf_virt_outside);
         } else {
             return None;

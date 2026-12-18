@@ -10,7 +10,7 @@ use crate::{
             xhci::{
                 device::XHCIDevice,
                 ring::wait_for_transfer_event,
-                trb::{TRB_IOC, normal_trb},
+                trb::{TRB_IOC, TRB_ISP, normal_trb},
             },
         },
     },
@@ -49,7 +49,7 @@ impl USBMassStorageDevice {
                 data_transfer_length: 8,
                 flags: 0x80,
                 lun: 0,
-                cdb_length: 16,
+                cdb_length: 10,
                 cdb,
             },
             false,
@@ -118,7 +118,7 @@ impl USBMassStorageDevice {
 
         {
             let mut ev = event_ring.lock();
-            if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+            if wait_for_transfer_event(&mut ev, &device.regs) != Some(0) {
                 boot_log!(
                     "! BOT CBW failed slot={} CDB={:#04x} tag={}",
                     device.slot_id,
@@ -126,6 +126,7 @@ impl USBMassStorageDevice {
                     { cbw.tag }
                 );
                 dealloc_dma_frame(cbw_phys);
+                dealloc_dma_frame(status_phys);
                 return None;
             };
         }
@@ -140,35 +141,45 @@ impl USBMassStorageDevice {
                 .regs
                 .ring_doorbell(device.slot_id as u16, 2 * device.ep_out as u32);
         } else {
-            device
-                .bulk_in
-                .enqueue(normal_trb(output_phys, cbw.data_transfer_length, TRB_IOC));
+            device.bulk_in.enqueue(normal_trb(
+                output_phys,
+                cbw.data_transfer_length,
+                TRB_IOC | TRB_ISP,
+            ));
             device
                 .regs
                 .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
         }
 
-        {
+        let data_residue = {
             let mut ev = event_ring.lock();
-            if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+            let Some(left) = wait_for_transfer_event(&mut ev, &device.regs) else {
                 boot_log!(
                     "! BOT data failed slot={} CDB={:#04x} tag={}",
                     device.slot_id,
                     cbw.cdb[0],
                     { cbw.tag }
                 );
+                dealloc_dma_frame(status_phys);
                 return None;
             };
-        }
+            left
+        };
 
-        device.bulk_in.enqueue(normal_trb(status_phys, 13, TRB_IOC));
+        device
+            .bulk_in
+            .enqueue(normal_trb(status_phys, 13, TRB_IOC | TRB_ISP));
         device
             .regs
             .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
 
         {
             let mut ev = event_ring.lock();
-            if !wait_for_transfer_event(&mut ev, &device.regs, |_| {}) {
+            let completion = wait_for_transfer_event(&mut ev, &device.regs);
+            if completion != Some(0) {
+                if completion.is_some() {
+                    dealloc_dma_frame(status_phys);
+                }
                 boot_log!(
                     "! BOT CSW failed slot={} CDB={:#04x} tag={}",
                     device.slot_id,
@@ -181,10 +192,14 @@ impl USBMassStorageDevice {
 
         let csw = unsafe { *(status_virt as *const CommandStatusWrapper) };
 
-        if csw.signature != 0x5342_5355 || csw.tag != cbw.tag || csw.status != 0 {
+        dealloc_dma_frame(status_phys);
+        if csw.signature != 0x5342_5355 || csw.tag != cbw.tag || csw.status != 0
+            || data_residue != 0 || csw.residue != 0
+        {
             boot_log!(
-                "! BOT CSW status={} residue={} sig={:08x} tag={} expected={} CDB={:#04x}",
+                "! BOT CSW status={} xHC={} residue={} sig={:08x} tag={} expected={} CDB={:#04x}",
                 csw.status,
+                data_residue,
                 { csw.residue },
                 { csw.signature },
                 { csw.tag },
@@ -193,8 +208,6 @@ impl USBMassStorageDevice {
             );
             return None;
         }
-
-        dealloc_dma_frame(status_phys);
 
         return Some(csw);
     }
@@ -260,7 +273,7 @@ impl BlockDevice for USBMassStorageDevice {
                     data_transfer_length: bytes as u32,
                     flags: 0x80,
                     lun: 0,
-                    cdb_length: 16,
+                    cdb_length: 10,
                     cdb,
                 },
                 false,
@@ -370,15 +383,11 @@ impl BlockDevice for USBMassStorageDevice {
                     data_transfer_length: bytes as u32,
                     flags: 0x00,
                     lun: 0,
-                    cdb_length: 16,
+                    cdb_length: 10,
                     cdb,
                 },
                 true,
             ) else {
-                for (phys, _) in &frames {
-                    dealloc_dma_frame(*phys);
-                }
-
                 result = Err(BlockError::WriteError);
                 break;
             };
