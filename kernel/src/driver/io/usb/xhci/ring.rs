@@ -5,7 +5,6 @@ use crate::{
         regs::XHCIRegs,
         trb::{TRB, TRB_CYCLE, link_trb},
     },
-    util::wait_until,
 };
 
 #[derive(Clone, Copy)]
@@ -127,51 +126,88 @@ impl Ring {
     }
 }
 
-pub fn wait_for_transfer_event(ring: &mut Ring, regs: &XHCIRegs) -> Option<u32> {
-    let mut i = 0;
-    let mf = || regs.read32(regs.rtsoff as u64) & 0x3FFF;
-    for _ in 0..100 {
-        let start = mf();
+#[derive(PartialEq)]
+pub enum TransferError {
+    Timeout,
+    Failed,
+}
 
-        // wait for one MF increment
-        if !wait_until(|| (mf().wrapping_sub(start) & 0x3FFF) >= 1, 10_000_000) {
-            boot_log!("Port {}: MF stalled", i);
-            return None;
-        }
+#[track_caller]
+pub fn wait_for_transfer_event(
+    ring: &mut Ring,
+    regs: &XHCIRegs,
+    slot: u8,
+    dci: u8,
+    expected: Option<u64>,
+) -> Result<u32, TransferError> {
+    let mf = || regs.read32(regs.rtsoff as u64) & 0x3fff;
+    let mut last = mf();
+    let mut ticks = 0;
+    let mut stalled = 0;
 
-        #[allow(unused_variables)]
-        if let Some(event) = ring.dequeue(regs) {
-            match event {
-                XHCIEvent::TransferEvent {
-                    trb_ptr,
-                    completion_code,
-                    residue,
-                    slot_id,
-                    ep_index,
-                } => match completion_code {
-                    code if code == CompletionCode::Success as u8
-                        || code == CompletionCode::ShortPacket as u8 =>
-                    {
-                        return Some(residue);
-                    }
-                    _ => {
-                        boot_log!(
-                            "! USB transfer cc={} slot={} ep_index={} residue={}",
-                            completion_code,
-                            slot_id,
-                            ep_index,
-                            residue
-                        );
-                        return None;
-                    }
-                },
-                _ => continue,
+    loop {
+        if let Some(XHCIEvent::TransferEvent {
+            trb_ptr,
+            completion_code: cc,
+            residue,
+            slot_id,
+            ep_index,
+        }) = ring.dequeue(regs)
+        {
+            if slot_id == slot && ep_index == dci - 1 && expected.is_none_or(|p| p == trb_ptr) {
+                if cc != CompletionCode::Success as u8 || ticks >= 100 {
+                    boot_log!(
+                        "USB {}us slot={} dci={} cc={} left={}",
+                        ticks * 125,
+                        slot,
+                        dci,
+                        cc,
+                        residue
+                    );
+                }
+
+                return if cc == CompletionCode::Success as u8
+                    || (cc == CompletionCode::ShortPacket as u8 && dci > 1 && dci & 1 == 1)
+                {
+                    Ok(residue)
+                } else {
+                    Err(TransferError::Failed)
+                };
             }
+
+            boot_log!(
+                "! stale USB event slot={} ep_index={} ptr={:#x}",
+                slot_id,
+                ep_index,
+                trb_ptr
+            );
         }
 
-        i += 1;
-    }
+        // Eight microframes per ms. Accumulate across the 14-bit wrap.
+        let now = mf();
+        ticks += now.wrapping_sub(last) & 0x3fff;
+        stalled = if now == last { stalled + 1 } else { 0 };
+        last = now;
 
-    boot_log!("! xHCI transfer event timeout");
-    return None;
+        if ticks >= 24000 || stalled >= 1_000_000 {
+            boot_log!(
+                "! USB timeout {}ms stuck={} slot={} dci={} at {}",
+                ticks / 8,
+                stalled >= 1_000_000,
+                slot,
+                dci,
+                core::panic::Location::caller()
+            );
+
+            boot_log!("! USBSTS={:#x} ERDP={:#x}", regs.usbsts(), regs.erdp());
+
+            for i in 0..(regs.hcsparams1() >> 24) as u8 {
+                boot_log!("port {} PORTSC={:#x}", i, regs.port(i).portsc());
+            }
+
+            return Err(TransferError::Timeout);
+        }
+
+        core::hint::spin_loop();
+    }
 }

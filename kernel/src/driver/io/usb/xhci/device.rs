@@ -12,6 +12,10 @@ pub enum DeviceType {
 pub struct XHCIDevice {
     pub regs: XHCIRegs,
     pub slot_id: u8,
+    pub port: u8,
+    pub output_ctx: u64,
+    pub stride: u8,
+    pub needs_reset: bool,
     pub ep_in: u8,
     pub ep_out: u8,
     pub bulk_in: Ring,

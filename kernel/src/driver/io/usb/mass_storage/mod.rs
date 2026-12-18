@@ -8,9 +8,10 @@ use crate::{
         usb::{
             mass_storage::scsi::{CommandBlockWrapper, CommandStatusWrapper},
             xhci::{
+                context::EpCtx,
                 device::XHCIDevice,
-                ring::wait_for_transfer_event,
-                trb::{TRB_IOC, TRB_ISP, normal_trb},
+                ring::{Ring, TransferError, wait_for_transfer_event},
+                trb::{TRB, TRB_IOC, TRB_ISP, normal_trb},
             },
         },
     },
@@ -31,185 +32,259 @@ pub struct USBMassStorageDevice {
     pub tag: Mutex<u32>,
 }
 
-impl USBMassStorageDevice {
-    pub fn initialize(&mut self) -> bool {
-        let mut cdb = [0u8; 16];
-        cdb[0] = 0x25;
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Cbw,
+    DataIn,
+    DataOut,
+    Csw,
+}
 
-        let Some((output_phys, output_virt)) = alloc_dma_frame() else {
-            boot_log!("USB Mass Storage Error: Could not allocate DMA frame");
-            return false;
-        };
+struct Frame {
+    phys: u64,
+    virt: *mut u8,
+    pending: bool,
+}
 
-        let Some(_) = self.bot_command(
-            output_phys,
-            CommandBlockWrapper {
-                signature: 0x43425355,
-                tag: 0,
-                data_transfer_length: 8,
-                flags: 0x80,
-                lun: 0,
-                cdb_length: 10,
-                cdb,
-            },
-            false,
-        ) else {
-            dealloc_dma_frame(output_phys);
-            return false;
-        };
+impl Frame {
+    fn new() -> Option<Self> {
+        let (phys, virt) = alloc_dma_frame()?;
 
-        let last_lba = u32::from_be(unsafe { *(output_virt as *const u32) });
-        let block_len = u32::from_be(unsafe { *(output_virt.add(4) as *const u32) });
-        self.capacity_sectors = last_lba as u64 + 1;
-        self.sector_size = block_len;
-
-        dealloc_dma_frame(output_phys);
-
-        boot_log!(
-            "USB READ CAPACITY last_lba={} sector_bytes={}",
-            last_lba,
-            block_len
-        );
-        if self.capacity_sectors == 0 || self.sector_size == 0 {
-            return false;
-        }
-
-        return true;
+        Some(Self {
+            phys,
+            virt,
+            pending: false,
+        })
     }
 
-    pub fn bot_command(
-        &self,
-        output_phys: u64,
-        mut cbw: CommandBlockWrapper,
-        write: bool,
-    ) -> Option<CommandStatusWrapper> {
-        let mut tag = self.tag.lock();
-        cbw.tag = tag.clone();
-        *tag = tag.wrapping_add(1);
-        drop(tag);
-
-        let mut device = self.device.lock();
-        let event_ring = device.event_ring.clone();
-        let mut frames: [(u64, *mut u8); 2] = [(0, 0 as *mut u8); 2];
-        for n in 0..2 {
-            if let Some(frame) = alloc_dma_frame() {
-                frames[n] = frame;
-            } else {
-                boot_log!("USB Mass Storage Error: Could not allocate DMA frame");
-                return None;
-            }
-        }
-
-        let (cbw_phys, cbw_virt) = frames[0];
-        let (status_phys, status_virt) = frames[1];
-
-        unsafe {
-            core::ptr::write_volatile(cbw_virt as *mut CommandBlockWrapper, cbw);
-        }
-
-        device.bulk_out.enqueue(normal_trb(
-            cbw_phys,
-            size_of::<CommandBlockWrapper>() as u32,
-            TRB_IOC,
-        ));
-        device
-            .regs
-            .ring_doorbell(device.slot_id as u16, 2 * device.ep_out as u32);
-
-        {
-            let mut ev = event_ring.lock();
-            if wait_for_transfer_event(&mut ev, &device.regs) != Some(0) {
-                boot_log!(
-                    "! BOT CBW failed slot={} CDB={:#04x} tag={}",
-                    device.slot_id,
-                    cbw.cdb[0],
-                    { cbw.tag }
-                );
-                dealloc_dma_frame(cbw_phys);
-                dealloc_dma_frame(status_phys);
-                return None;
-            };
-        }
-
-        dealloc_dma_frame(cbw_phys);
-
-        if write {
-            device
-                .bulk_out
-                .enqueue(normal_trb(output_phys, cbw.data_transfer_length, TRB_IOC));
-            device
-                .regs
-                .ring_doorbell(device.slot_id as u16, 2 * device.ep_out as u32);
+    fn transfer(
+        &mut self,
+        dev: &mut XHCIDevice,
+        events: &mut Ring,
+        len: u32,
+        phase: Phase,
+    ) -> Option<u32> {
+        let (ring, dci, flags) = if matches!(phase, Phase::DataIn | Phase::Csw) {
+            (&mut dev.bulk_in, 2 * dev.ep_in + 1, TRB_IOC | TRB_ISP)
         } else {
-            device.bulk_in.enqueue(normal_trb(
-                output_phys,
-                cbw.data_transfer_length,
-                TRB_IOC | TRB_ISP,
-            ));
-            device
-                .regs
-                .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
-        }
-
-        let data_residue = {
-            let mut ev = event_ring.lock();
-            let Some(left) = wait_for_transfer_event(&mut ev, &device.regs) else {
-                boot_log!(
-                    "! BOT data failed slot={} CDB={:#04x} tag={}",
-                    device.slot_id,
-                    cbw.cdb[0],
-                    { cbw.tag }
-                );
-                dealloc_dma_frame(status_phys);
-                return None;
-            };
-            left
+            (&mut dev.bulk_out, 2 * dev.ep_out, TRB_IOC)
         };
 
-        device
-            .bulk_in
-            .enqueue(normal_trb(status_phys, 13, TRB_IOC | TRB_ISP));
-        device
-            .regs
-            .ring_doorbell(device.slot_id as u16, 2 * device.ep_in as u32 + 1);
+        let ptr = ring.phys + ring.enqueue as u64 * size_of::<TRB>() as u64;
 
-        {
-            let mut ev = event_ring.lock();
-            let completion = wait_for_transfer_event(&mut ev, &device.regs);
-            if completion != Some(0) {
-                if completion.is_some() {
-                    dealloc_dma_frame(status_phys);
-                }
-                boot_log!(
-                    "! BOT CSW failed slot={} CDB={:#04x} tag={}",
-                    device.slot_id,
-                    cbw.cdb[0],
-                    { cbw.tag }
-                );
-                return None;
-            };
+        self.pending = true;
+
+        ring.enqueue(normal_trb(self.phys, len, flags));
+        dev.regs.ring_doorbell(dev.slot_id as u16, dci as u32);
+
+        let result = wait_for_transfer_event(events, &dev.regs, dev.slot_id, dci, Some(ptr));
+
+        self.pending = result == Err(TransferError::Timeout);
+
+        if result.is_err() {
+            let addr = dev.output_ctx + dci as u64 * dev.stride as u64;
+            let ep = unsafe { core::ptr::read_volatile(addr as *const EpCtx) };
+
+            boot_log!(
+                "! BOT {:?} port={} trb={:#x} ep state={} mps={} deq={:#x}",
+                phase,
+                dev.port,
+                ptr,
+                ep.ep_info & 7,
+                ep.ep_info2 >> 16,
+                ep.deq_ptr
+            );
         }
 
-        let csw = unsafe { *(status_virt as *const CommandStatusWrapper) };
+        let left = result.ok()?;
 
-        dealloc_dma_frame(status_phys);
-        if csw.signature != 0x5342_5355 || csw.tag != cbw.tag || csw.status != 0
-            || data_residue != 0 || csw.residue != 0
-        {
-            boot_log!(
-                "! BOT CSW status={} xHC={} residue={} sig={:08x} tag={} expected={} CDB={:#04x}",
-                csw.status,
-                data_residue,
-                { csw.residue },
-                { csw.signature },
-                { csw.tag },
-                { cbw.tag },
-                cbw.cdb[0]
-            );
+        if left != 0 && phase != Phase::DataIn {
+            boot_log!("! short BOT {:?} residue={}", phase, left);
             return None;
         }
 
-        return Some(csw);
+        len.checked_sub(left)
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if !self.pending {
+            dealloc_dma_frame(self.phys);
+        }
+    }
+}
+
+impl USBMassStorageDevice {
+    pub fn initialize(&mut self) -> bool {
+        let Some(mut data) = Frame::new() else {
+            return false;
+        };
+
+        let mut cdb = [0; 16];
+        cdb[0] = 0x25;
+
+        let capacity = CommandBlockWrapper {
+            signature: 0x43425355,
+            tag: 0,
+            data_transfer_length: 8,
+            flags: 0x80,
+            lun: 0,
+            cdb_length: 10,
+            cdb,
+        };
+
+        for attempt in 1..=3 {
+            match self.bot_command(&mut data, capacity) {
+                Some((0, 8)) => {
+                    let bytes = unsafe { core::ptr::read_volatile(data.virt.cast::<[u8; 8]>()) };
+
+                    let last = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+                    let size = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+
+                    boot_log!("USB READ CAPACITY last_lba={} sector_bytes={}", last, size);
+
+                    if last == u32::MAX || size == 0 || size > 4096 || 4096 % size != 0 {
+                        boot_log!("! unsupported USB geometry");
+                        return false;
+                    }
+
+                    self.capacity_sectors = last as u64 + 1;
+                    self.sector_size = size;
+
+                    return true;
+                }
+                Some((1, _)) => {}
+                _ => return false,
+            }
+
+            let mut sense = [0; 16];
+            sense[0] = 3;
+            sense[4] = 18;
+
+            let Some((0, n)) = self.bot_command(
+                &mut data,
+                CommandBlockWrapper {
+                    cdb: sense,
+                    cdb_length: 6,
+                    data_transfer_length: 18,
+                    ..capacity
+                },
+            ) else {
+                return false;
+            };
+
+            let b = unsafe { core::slice::from_raw_parts(data.virt, n as usize) };
+
+            let (key, asc, ascq) = match b.first().map(|x| x & 0x7f) {
+                Some(0x70 | 0x71) if n >= 14 && b[7] >= 6 => (b[2] & 15, b[12], b[13]),
+                Some(0x72 | 0x73) if n >= 8 => (b[1] & 15, b[2], b[3]),
+                _ => return false,
+            };
+
+            boot_log!("USB sense key={:02x} ASC={:02x}/{:02x}", key, asc, ascq);
+
+            if attempt == 3 || !(key == 6 || (key, asc, ascq) == (2, 4, 1)) {
+                return false;
+            }
+
+            if key == 2 {
+                let regs = self.device.lock().regs;
+                let mf = || regs.read32(regs.rtsoff as u64);
+                let start = mf();
+
+                if !crate::util::wait_until(
+                    || (mf().wrapping_sub(start) & 0x3fff) >= 800,
+                    10_000_000,
+                ) {
+                    return false;
+                }
+            }
+
+            boot_log!("USB retry READ CAPACITY(10) attempt={}", attempt + 1);
+        }
+
+        false
+    }
+
+    fn bot_command(&self, data: &mut Frame, mut cbw: CommandBlockWrapper) -> Option<(u8, u32)> {
+        let mut dev = self.device.lock();
+
+        if dev.needs_reset {
+            return None;
+        }
+
+        let mut wrapper = Frame::new()?;
+
+        let mut tag = self.tag.lock();
+        cbw.tag = *tag;
+        *tag = tag.wrapping_add(1);
+        drop(tag);
+
+        let shared = dev.event_ring.clone();
+        let mut events = shared.lock();
+
+        dev.needs_reset = true;
+
+        unsafe {
+            core::ptr::write_volatile(wrapper.virt.cast::<CommandBlockWrapper>(), cbw);
+        }
+
+        wrapper.transfer(
+            &mut dev,
+            &mut events,
+            size_of::<CommandBlockWrapper>() as u32,
+            Phase::Cbw,
+        )?;
+
+        let input = cbw.flags & 0x80 != 0;
+        let len = cbw.data_transfer_length;
+
+        let got = data.transfer(
+            &mut dev,
+            &mut events,
+            len,
+            if input { Phase::DataIn } else { Phase::DataOut },
+        )?;
+
+        wrapper.transfer(
+            &mut dev,
+            &mut events,
+            size_of::<CommandStatusWrapper>() as u32,
+            Phase::Csw,
+        )?;
+
+        let csw = unsafe { core::ptr::read_volatile(wrapper.virt.cast::<CommandStatusWrapper>()) };
+
+        if csw.signature != 0x53425355 || csw.tag != cbw.tag || csw.status > 1 || csw.residue > len
+        {
+            boot_log!(
+                "! invalid CSW sig={:08x} tag={} expected={} status={} residue={}",
+                { csw.signature },
+                { csw.tag },
+                { cbw.tag },
+                csw.status,
+                { csw.residue }
+            );
+
+            return None;
+        }
+
+        dev.needs_reset = false;
+
+        let valid = got.min(len - csw.residue);
+
+        if csw.status != 0 || valid != len {
+            boot_log!(
+                "! BOT CDB={:#04x} status={} xHC={} CSW residue={}",
+                cbw.cdb[0],
+                csw.status,
+                len - got,
+                { csw.residue }
+            );
+        }
+
+        Some((csw.status, valid))
     }
 }
 
@@ -235,19 +310,11 @@ impl BlockDevice for USBMassStorageDevice {
 
         let mut frames = Vec::with_capacity(frame_count as usize);
         for _ in 0..frame_count {
-            match alloc_dma_frame() {
-                Some(frame) => frames.push(frame),
-                None => {
-                    for (phys, _) in &frames {
-                        dealloc_dma_frame(*phys);
-                    }
-                    return Err(BlockError::SystemError);
-                }
-            }
+            frames.push(Frame::new().ok_or(BlockError::SystemError)?);
         }
 
         let mut result = Ok(());
-        for (n, (phys, _)) in frames.iter().enumerate() {
+        for (n, frame) in frames.iter_mut().enumerate() {
             let mut cdb = [0u8; 16];
             cdb[0] = 0x28; // READ
 
@@ -265,8 +332,8 @@ impl BlockDevice for USBMassStorageDevice {
             cdb[7] = transfer_length as u8;
             cdb[8] = (transfer_length >> 8) as u8;
 
-            let Some(_) = self.bot_command(
-                *phys,
+            if self.bot_command(
+                frame,
                 CommandBlockWrapper {
                     signature: 0x43425355,
                     tag: 0,
@@ -276,12 +343,8 @@ impl BlockDevice for USBMassStorageDevice {
                     cdb_length: 10,
                     cdb,
                 },
-                false,
-            ) else {
-                for (phys, _) in &frames {
-                    dealloc_dma_frame(*phys);
-                }
-
+            ) != Some((0, bytes as u32))
+            {
                 boot_log!(
                     "! USB READ(10) lba={} sectors={}",
                     sector + start,
@@ -294,20 +357,16 @@ impl BlockDevice for USBMassStorageDevice {
 
         if result.is_ok() {
             let mut copied = 0u64;
-            for (_, virt) in &frames {
+            for frame in &frames {
                 let n = core::cmp::min(4096, total_bytes - copied);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        *virt,
+                        frame.virt,
                         buffer.as_mut_ptr().add(copied as usize),
                         n as usize,
                     );
                 }
                 copied += n;
-            }
-
-            for (phys, _) in &frames {
-                dealloc_dma_frame(*phys); // do not the memory leak
             }
         }
 
@@ -332,24 +391,16 @@ impl BlockDevice for USBMassStorageDevice {
 
         let mut frames = Vec::with_capacity(frame_count as usize);
         for _ in 0..frame_count {
-            match alloc_dma_frame() {
-                Some(frame) => frames.push(frame),
-                None => {
-                    for (phys, _) in &frames {
-                        dealloc_dma_frame(*phys);
-                    }
-                    return Err(BlockError::SystemError);
-                }
-            }
+            frames.push(Frame::new().ok_or(BlockError::SystemError)?);
         }
 
         let mut copied = 0u64;
-        for (_, virt) in &frames {
+        for frame in &frames {
             let n = core::cmp::min(4096, total_bytes - copied);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     buffer.as_ptr().add(copied as usize),
-                    *virt,
+                    frame.virt,
                     n as usize,
                 );
             }
@@ -357,7 +408,7 @@ impl BlockDevice for USBMassStorageDevice {
         }
 
         let mut result = Ok(());
-        for (n, (phys, _)) in frames.iter().enumerate() {
+        for (n, frame) in frames.iter_mut().enumerate() {
             let mut cdb = [0u8; 16];
             cdb[0] = 0x2A; // WRITE
 
@@ -375,8 +426,8 @@ impl BlockDevice for USBMassStorageDevice {
             cdb[7] = transfer_length as u8;
             cdb[8] = (transfer_length >> 8) as u8;
 
-            let Some(_) = self.bot_command(
-                *phys,
+            if self.bot_command(
+                frame,
                 CommandBlockWrapper {
                     signature: 0x43425355,
                     tag: 0,
@@ -386,15 +437,11 @@ impl BlockDevice for USBMassStorageDevice {
                     cdb_length: 10,
                     cdb,
                 },
-                true,
-            ) else {
+            ) != Some((0, bytes as u32))
+            {
                 result = Err(BlockError::WriteError);
                 break;
             };
-        }
-
-        for (phys, _) in &frames {
-            dealloc_dma_frame(*phys);
         }
 
         result

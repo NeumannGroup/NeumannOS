@@ -354,7 +354,7 @@ impl XHCIController {
 
         self.regs.ring_doorbell(slot_id, 1);
 
-        if wait_for_transfer_event(&mut event_ring, &self.regs) == Some(0) {
+        if wait_for_transfer_event(&mut event_ring, &self.regs, slot_id as u8, 1, None) == Ok(0) {
             return Some(buf_virt_outside);
         } else {
             return None;
@@ -868,6 +868,10 @@ impl XHCIController {
         let mut device = XHCIDevice {
             regs: self.regs.clone(),
             slot_id: enabled_slot_id,
+            port: index,
+            output_ctx: output_ctx_virt as u64,
+            stride: self.stride,
+            needs_reset: false,
             ep_in: bulk_in,
             ep_out: bulk_out,
             bulk_in: Ring::new(bulk_in_ring_phys, bulk_in_ring_virt as u64, 256),
